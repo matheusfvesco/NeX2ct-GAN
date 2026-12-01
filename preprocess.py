@@ -12,35 +12,75 @@ from lib.dicom import (
 )
 from lib.io import PatientDataStorer
 from lib.data.dicom import DicomDataset
+from lib.data.audit import EventJournal, preprocessing_subset_report
+from lib.data.inventory import (
+    SUBSET_ALGORITHM,
+    SUBSET_SEED,
+    plan_preprocessing_subset,
+    preprocessing_subset_context,
+    record_preprocessing_subset_outcome,
+)
 from lib.logging import setup_logger
 from pathlib import Path
 from collections import defaultdict
 from datetime import datetime, timezone
 from tqdm import tqdm
+import argparse
 import csv
 import hashlib
 
 
-def main():
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--subset", nargs="?", const="3", metavar="X",
+        help="Create an isolated diagnostic dataset with up to X patients per source (default: 3)",
+    )
+    args = parser.parse_args(argv)
+    if args.subset is not None:
+        try:
+            args.subset = int(args.subset)
+        except ValueError:
+            parser.error("--subset requires a positive integer")
+        if args.subset <= 0:
+            parser.error("--subset requires a positive integer")
+
+    run_id = datetime.now(timezone.utc).isoformat()
+    subset_run_dir = None
+    if args.subset is not None:
+        subset_run_dir = Path("output/preprocess/subset") / run_id.replace(":", "-")
+        subset_run_dir.mkdir(parents=True)
+
     # Setup logger
     logger = setup_logger(
-        logger_name="preprocess",
+        logger_name="preprocess" if subset_run_dir is None else f"preprocess-subset-{subset_run_dir.name}",
         experiment_name="creating gan dataset",
         filename_comment="preprocess",
+        log_dir=subset_run_dir / "logs" if args.subset is not None else "logs",
     )
 
     DATA_ROOT = Path("data")
-    SAVE_ROOT = Path("preprocess/GAN-dataset")
     SAVE_ROOT = Path("output/preprocess/GAN-dataset-complete-clipped-shifted")
     DATASETS = ["MIDRC-RICORD-1A", "MIDRC-RICORD-1C", "LIDC-IDRI"]
     DATASETS = ["gan_dataset"]
 
+    if args.subset is not None:
+        SAVE_ROOT = subset_run_dir / "GAN-dataset"
     SAVE_ROOT.mkdir(parents=True, exist_ok=True)
 
+    subset_plan = None
+    event_journal = None
+    if args.subset is not None:
+        event_journal = EventJournal(SAVE_ROOT.parent / "audit" / "events.jsonl", batch=True)
+        subset_plan = plan_preprocessing_subset(
+            DATA_ROOT, DATASETS, args.subset, event_journal
+        )
+        subset_plan["event_journal"] = event_journal
+
     dataset = DicomDataset(
-        root_dir=DATA_ROOT, accepted_datasets=DATASETS, logger=logger
+        root_dir=DATA_ROOT, accepted_datasets=DATASETS, logger=logger,
+        subset_plan=subset_plan,
     )
-    run_id = datetime.now(timezone.utc).isoformat()
 
     dataset.load()
 
@@ -93,7 +133,13 @@ def main():
         f"Writing per patient summary to {SAVE_ROOT.parent / 'raw_data_summary.csv'}..."
     )
     with open(SAVE_ROOT.parent / "raw_data_summary.csv", "w") as f:
-        writer = csv.DictWriter(f=f, fieldnames=data_summary[0].keys(), delimiter=";")
+        if data_summary:
+            raw_summary_fields = data_summary[0].keys()
+        elif args.subset is not None:
+            raw_summary_fields = ["patient"]
+        else:
+            raw_summary_fields = data_summary[0].keys()
+        writer = csv.DictWriter(f=f, fieldnames=raw_summary_fields, delimiter=";")
         writer.writeheader()
         writer.writerows(data_summary)
     logger.info("Success!\n\n")
@@ -152,6 +198,8 @@ def main():
 
     # filters dataset
     dataset.filter_dataset()
+    subset_summary = subset_plan["summary"] if subset_plan is not None else None
+
     source_root = Path(__file__).resolve().parent
     selection_context = {
         "annotation_path": dataset.selection_annotation_path,
@@ -165,6 +213,12 @@ def main():
                          "lib/utils/dicom.py", "lib/process/preprocess.py", "lib/process/drr.py")
         },
     }
+    selection_context.update(
+        preprocessing_subset_context(
+            subset_plan, args.subset, source_root,
+            selection_context["processing_source_sha256"],
+        )
+    )
 
     # Prints and writes Patient and basic data availability for each patient on disk
     # after filtering them.
@@ -215,7 +269,10 @@ def main():
         f"Writing per patient summary to {SAVE_ROOT.parent / 'filtered_data_summary.csv'}..."
     )
     with open(SAVE_ROOT.parent / "filtered_data_summary.csv", "w") as f:
-        writer = csv.DictWriter(f=f, fieldnames=data_summary[0].keys(), delimiter=";")
+        filtered_summary_fields = ["patient"] if args.subset is not None and not data_summary else data_summary[0].keys()
+        writer = csv.DictWriter(
+            f=f, fieldnames=filtered_summary_fields, delimiter=";"
+        )
         writer.writeheader()
         writer.writerows(data_summary)
     logger.info("Finished!\n\n")
@@ -272,8 +329,8 @@ def main():
         logger.debug(f"{count}: {counts[count]}")
     logger.debug("Finished!\n\n")
 
-    writing_progress_bar = tqdm(total=len(list(dataset.keys())))
     processing_failures = []
+    writing_progress_bar = tqdm(total=len(dataset.keys()))
     if hashlib.sha256(Path(dataset.selection_annotation_path).read_bytes()).hexdigest() != dataset.selection_annotation_sha256:
         raise ValueError("Original patient selection annotations changed before generation; processing blocked")
 
@@ -289,6 +346,10 @@ def main():
             row = dataset.audit.patients_by_id.get(patient)
             if row is not None:
                 row.update(processing_status="not_attempted", processing_reason="no_ct")
+            record_preprocessing_subset_outcome(
+                subset_plan, patient, "discarded", event_journal,
+                "generation", "no_ct", durable=True,
+            )
             continue
 
         patient_output_file = SAVE_ROOT / patient / "ct_xray_data.h5"
@@ -300,6 +361,10 @@ def main():
             if row is not None:
                 row.update(processing_status="existing_output_not_verified", output_path=str(patient_output_file),
                            metadata_status="not_verified")
+            record_preprocessing_subset_outcome(
+                subset_plan, patient, "discarded", event_journal,
+                "generation", "existing_output_not_verified", durable=True,
+            )
             continue
         logger.debug("Writing patient data to disk...")
         try:
@@ -322,9 +387,18 @@ def main():
             row = dataset.audit.patients_by_id.get(patient)
             if row is not None:
                 row.update(processing_status="processing_failed", processing_error=str(e))
+            record_preprocessing_subset_outcome(
+                subset_plan, patient, "failed", event_journal,
+                "generation", str(e), durable=True,
+            )
             for row in dataset.audit.series_by_patient[patient] + dataset.audit.files_by_patient[patient]:
                 if row.get("selection_status") == "selected":
                     row.update(processing_status="processing_failed")
+        else:
+            record_preprocessing_subset_outcome(
+                subset_plan, patient, "succeeded", event_journal,
+                "generation", durable=True,
+            )
 
         logger.debug("Clearing cache...")
         ct_scans: list[CTScanDirectory] = dataset[patient]["cts"]
@@ -340,6 +414,8 @@ def main():
     logger.info("Finished!\n\n")
 
     writing_progress_bar.close()
+    if event_journal is not None:
+        event_journal.log_subset_summary(logger, subset_summary)
 
     # TODO access the hdf5 and ensure the stats remain the same, like
     # total number of paired patients.
@@ -393,16 +469,22 @@ def main():
     selection_preservation = {**dataset.selection_preservation, "reference_bytes_unchanged": reference_unchanged}
     if not reference_unchanged:
         selection_preservation["status"] = "blocked_reference_changed"
+    if event_journal is not None:
+        event_journal.consolidate(SAVE_ROOT.parent / "audit" / "events.json")
+    diagnostic_report, has_subset_issues = preprocessing_subset_report(
+        subset_plan, args.subset, SUBSET_ALGORITHM, SUBSET_SEED,
+        SAVE_ROOT.parent / "audit" / "events.json",
+    )
     dataset.audit.persist_run_report(
         {
             "schema_version": 1,
             "run_id": run_id,
             "status": "blocked_reference_changed" if not reference_unchanged else (
-                "partially_succeeded" if processing_failures else "succeeded"
+                "partially_succeeded" if processing_failures or has_subset_issues else "succeeded"
             ),
             "processing_failures": sorted(processing_failures),
+            **diagnostic_report,
             "selection_context": selection_context,
-            "inventory_complete": True,
             "selection": {
                 "annotation_path": str((DATA_ROOT / "patient-selection-annotation.json").resolve()),
                 "annotation_sha256": dataset.selection_annotation_sha256,

@@ -417,12 +417,14 @@ def _exam_final_status(row: dict) -> str:
 class EventJournal:
     """Track processing events in memory or in a persistent JSONL journal."""
 
-    def __init__(self, path: str | Path | None = None) -> None:
+    def __init__(self, path: str | Path | None = None, *, batch=False) -> None:
         self.path = Path(path) if path is not None else None
         if self.path is not None:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         self._attempts = {}
         self.events = []
+        self._pending = []
+        self._batch = batch
         if self.path is not None and self.path.exists():
             with self.path.open(encoding="utf-8") as stream:
                 for number, line in enumerate(stream, 1):
@@ -441,6 +443,56 @@ class EventJournal:
                      "status": "started", "attempt": attempt, "output_path": str(output_path)})
         return attempt
 
+    def record_subset_selection(self, selected_by_source, index_hashes, algorithm, seed):
+        """Durably record subset IDs before the selected DICOM roots are loaded."""
+        for source, patient_ids in sorted(selected_by_source.items()):
+            if not patient_ids:
+                self.append({
+                    "stage": "subset_selection", "status": "no_candidates",
+                    "source": source, "index_sha256": index_hashes,
+                    "algorithm": algorithm, "seed": seed,
+                })
+                continue
+            for patient_id in patient_ids:
+                self.append({
+                    "patient_id": patient_id, "stage": "subset_selection",
+                    "status": "selected", "source": source,
+                    "index_sha256": index_hashes, "algorithm": algorithm,
+                    "seed": seed,
+                })
+        self.flush()
+
+    def record_subset_index_failure(self, error):
+        self.append({
+            "stage": "index_selection", "status": "failed",
+            "reason": str(error), "exception_type": type(error).__name__,
+        })
+
+    def record_missing_subset_series(self, rows):
+        for row in rows:
+            self.append({
+                "patient_id": row["patient_id"], "source": row["source"],
+                "stage": "index_resolution", "status": "missing_series",
+                "reason": "indexed_series_directory_missing", "path": row["path"],
+            })
+
+    def record_subset_outcome(self, patient_id, source, status, stage, reason=None):
+        if status not in {"discarded", "failed", "succeeded"}:
+            raise ValueError(f"Invalid subset outcome: {status}")
+        self.append({
+            "patient_id": patient_id, "source": source, "stage": stage,
+            "status": status, "reason": reason,
+        })
+        self.flush()
+
+    def log_subset_summary(self, logger, summary):
+        for source, counts in sorted(summary.items()):
+            logger.info(
+                f"Subset {source}: {counts['selected_count']} selected, "
+                f"{counts['succeeded']} succeeded, {counts['discarded']} discarded, "
+                f"{counts['failed']} failed, {counts['pending']} pending"
+            )
+
     def append(self, event: dict) -> None:
         row = {
             "schema_version": AUDIT_SCHEMA_VERSION,
@@ -450,13 +502,25 @@ class EventJournal:
         }
         self.events.append(row)
         if self.path is not None:
-            payload = json.dumps(row, ensure_ascii=False, sort_keys=True, default=_json_default)
-            with self.path.open("a", encoding="utf-8", newline="\n") as stream:
-                stream.write(payload + "\n")
-                stream.flush()
-                os.fsync(stream.fileno())
+            self._pending.append(row)
+            if not self._batch or len(self._pending) >= 32:
+                self.flush()
+
+    def flush(self) -> None:
+        if self.path is None or not self._pending:
+            return
+        payload = "".join(
+            json.dumps(row, ensure_ascii=False, sort_keys=True, default=_json_default) + "\n"
+            for row in self._pending
+        )
+        with self.path.open("a", encoding="utf-8", newline="\n") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        self._pending.clear()
 
     def consolidate(self, output_path: str | Path) -> list[dict]:
+        self.flush()
         records = []
         if self.path is not None and self.path.exists():
             with self.path.open(encoding="utf-8") as stream:
@@ -471,3 +535,27 @@ class EventJournal:
         if output_path is not None:
             write_json(output_path, {"schema_version": AUDIT_SCHEMA_VERSION, "events": records})
         return records
+
+
+def preprocessing_subset_report(plan, limit, algorithm, seed, events_path):
+    if plan is None:
+        return {"inventory_complete": True}, False
+    report = {
+        "inventory_complete": False,
+        "inventory_scope": "diagnostic_subset",
+        "subset_inventory_complete": True,
+        "subset": {
+            "limit": limit,
+            "algorithm": algorithm,
+            "seed": seed,
+            "index_hashes": plan["index_hashes"],
+            "selected_by_source": plan["selected_by_source"],
+            "summary": plan["summary"],
+            "events_path": str(Path(events_path).resolve()),
+        },
+    }
+    has_issues = any(
+        counts["failed"] or counts["pending"]
+        for counts in plan["summary"].values()
+    )
+    return report, has_issues

@@ -4,10 +4,208 @@ from collections import defaultdict
 import hashlib
 import io
 from pathlib import Path
+from pathlib import PurePosixPath
 import csv
+from lib.data.cohort import normalize_patient_id
 
 SUBSET_SEED = 42
 SUBSET_ALGORITHM = "sha256-patient-ranking-v1"
+
+
+def _rank_subset_patients(patients, collection, seed):
+    return sorted(patients, key=lambda patient: (
+        hashlib.sha256(f"{SUBSET_ALGORITHM}\0{seed}\0{collection}\0{patient}".encode("utf-8")).digest(),
+        patient,
+    ))
+
+
+def _resolve_preprocessing_index_row(record, index_root, index_path, row_number):
+    collection = str(record.get("Collection") or "").strip()
+    raw_patient_id = str(record.get("Subject ID") or "").strip()
+    location = str(record.get("File Location") or "").strip()
+    patient_id = normalize_patient_id(raw_patient_id)
+    if not collection:
+        raise ValueError(f"Collection is missing at {index_path}:{row_number}")
+    if not patient_id:
+        raise ValueError(f"Patient identity is invalid at {index_path}:{row_number}")
+    if not location:
+        raise ValueError(f"File Location is missing at {index_path}:{row_number}")
+    parts = tuple(part for part in PurePosixPath(location).parts if part not in (".", ""))
+    if PurePosixPath(location).is_absolute() or ".." in parts:
+        raise ValueError(f"File Location escapes the dataset root at {index_path}:{row_number}")
+    if len(parts) < 3 or parts[0] != collection or parts[1] != raw_patient_id:
+        raise ValueError(f"File Location does not identify its indexed Collection and Subject ID at {index_path}:{row_number}")
+    for field in ("Modality", "Series UID", "Study UID"):
+        if not (record.get(field) or "").strip():
+            raise ValueError(f"{field} is missing at {index_path}:{row_number}")
+    return collection, patient_id, index_root / collection / raw_patient_id, index_root.joinpath(*parts)
+
+
+def _read_preprocessing_indexes(data_root, dataset_names):
+    collections = defaultdict(lambda: defaultdict(set))
+    index_hashes, detected_sources = {}, set()
+    required = {"Collection", "Subject ID", "File Location", "Modality", "Series UID", "Study UID"}
+    for dataset_name in sorted(dataset_names):
+        index_root = (Path(data_root) / dataset_name).absolute()
+        index_path = index_root / "metadata.csv"
+        raw = index_path.read_bytes()
+        index_hashes[dataset_name] = hashlib.sha256(raw).hexdigest()
+        reader = csv.DictReader(io.StringIO(raw.decode("utf-8-sig"), newline=""))
+        if not required.issubset(reader.fieldnames or []):
+            raise ValueError(f"Collection index {index_path} lacks columns: {sorted(required - set(reader.fieldnames or []))}")
+        for row_number, record in enumerate(reader, 2):
+            collection, patient_id, patient_root, target = _resolve_preprocessing_index_row(
+                record, index_root, index_path, row_number
+            )
+            detected_sources.add(collection)
+            collections[collection][patient_id].add((patient_root, target))
+        detected_sources.update(
+            child.name for child in index_root.iterdir()
+            if child.is_dir() and child.name != "__pycache__"
+        )
+    return collections, index_hashes, detected_sources
+
+
+def _select_preprocessing_patients(collections, detected_sources, count):
+    selected_by_source = {}
+    summary = {}
+    for source in sorted(detected_sources):
+        patients = collections[source]
+        selected = sorted(_rank_subset_patients(patients, source, SUBSET_SEED)[:count])
+        selected_by_source[source] = selected
+        summary[source] = {
+            "candidate_count": len(patients),
+            "selected_count": len(selected),
+            "selected_patient_ids": selected,
+            "discarded": 0,
+            "failed": 0,
+            "succeeded": 0,
+            "pending": len(selected),
+        }
+
+    selected_sources_by_patient = defaultdict(list)
+    for source, patients in selected_by_source.items():
+        for patient in patients:
+            selected_sources_by_patient[patient].append(source)
+    selected_patient_ids = sorted(selected_sources_by_patient)
+    return selected_by_source, summary, dict(selected_sources_by_patient), selected_patient_ids
+
+
+def _resolve_selected_patient_roots(collections, selected_patient_ids):
+    patient_roots = defaultdict(set)
+    root_sources = defaultdict(set)
+    missing_series = []
+    selected_ids = set(selected_patient_ids)
+    for source, patients in collections.items():
+        for patient, references in patients.items():
+            if patient not in selected_ids:
+                continue
+            for patient_root, series_path in sorted(references):
+                parent = patient_root.parent.parent
+                expected_root = parent.resolve() / patient_root.relative_to(parent)
+                if patient_root.resolve() != expected_root or not series_path.resolve().is_relative_to(expected_root):
+                    raise ValueError(f"Indexed path leaves the patient directory: {series_path}")
+                patient_roots[patient].add(patient_root)
+                root_sources[patient_root].add(source)
+                if not series_path.is_dir():
+                    missing_series.append({
+                        "patient_id": patient,
+                        "source": source,
+                        "path": str(series_path),
+                    })
+    return patient_roots, root_sources, missing_series
+
+
+def plan_preprocessing_subset(data_root, dataset_names, count, event_journal=None):
+    """Select candidate IDs and their patient roots from indexes without opening DICOMs."""
+    if count <= 0:
+        raise ValueError("Subset count must be a positive integer")
+    try:
+        collections, index_hashes, detected_sources = _read_preprocessing_indexes(
+            data_root, dataset_names
+        )
+        selected_by_source, summary, selected_sources_by_patient, selected_patient_ids = (
+            _select_preprocessing_patients(collections, detected_sources, count)
+        )
+        patient_roots, root_sources, missing_series = _resolve_selected_patient_roots(
+            collections, selected_patient_ids
+        )
+    except Exception as exc:
+        if event_journal is not None:
+            event_journal.record_subset_index_failure(exc)
+            event_journal.consolidate(event_journal.path.with_name("events.json"))
+        raise
+
+    plan = {
+        "selected_by_source": selected_by_source,
+        "selected_sources_by_patient": selected_sources_by_patient,
+        "selected_patient_ids": selected_patient_ids,
+        "patient_roots_by_id": {
+            patient: sorted(roots) for patient, roots in sorted(patient_roots.items())
+        },
+        "patient_root_sources": {
+            str(root): sorted(sources) for root, sources in sorted(root_sources.items())
+        },
+        "missing_series": missing_series,
+        "index_hashes": index_hashes,
+        "summary": summary,
+    }
+    if event_journal is not None:
+        event_journal.record_subset_selection(
+            selected_by_source, index_hashes, SUBSET_ALGORITHM, SUBSET_SEED
+        )
+        event_journal.record_missing_subset_series(missing_series)
+        event_journal.flush()
+    return plan
+
+
+def record_preprocessing_subset_outcome(
+    plan, patient_id, outcome, event_journal=None, stage=None, reason=None, durable=False
+):
+    if plan is None:
+        return []
+    if outcome not in {"discarded", "failed", "succeeded"}:
+        raise ValueError(f"Invalid subset outcome: {outcome}")
+    sources = plan["selected_sources_by_patient"].get(patient_id, ())
+    if not sources:
+        raise KeyError(f"Patient {patient_id} was not selected")
+    outcomes = plan.setdefault("outcomes", {})
+    if patient_id in outcomes:
+        raise ValueError(f"Patient {patient_id} already has a subset outcome")
+    outcomes[patient_id] = outcome
+    for source in sources:
+        counts = plan["summary"][source]
+        counts[outcome] += 1
+        counts["pending"] -= 1
+        if event_journal is not None:
+            event_journal.append({
+                "patient_id": patient_id,
+                "source": source,
+                "status": outcome,
+                "stage": stage or "processing",
+                "reason": reason,
+            })
+    if event_journal is not None and durable:
+        event_journal.flush()
+    return list(sources)
+
+
+def preprocessing_subset_context(plan, count, source_root, processing_hashes):
+    if plan is None:
+        return {}
+    return {
+        "subset_limit": count,
+        "subset_algorithm": SUBSET_ALGORITHM,
+        "subset_seed": SUBSET_SEED,
+        "diagnostic_output": True,
+        "metadata_index_sha256": plan["index_hashes"],
+        "processing_source_sha256": {
+            **processing_hashes,
+            "lib/data/inventory.py": hashlib.sha256(
+                (Path(source_root) / "lib/data/inventory.py").read_bytes()
+            ).hexdigest()
+        },
+    }
 
 
 def _raise_unless_continuing(continue_on_error, message):
@@ -68,13 +266,7 @@ def select_subset_by_dataset(data_root, dataset_names, cohort, count, seed=SUBSE
     selected_by_collection = {}
     for collection, patients in sorted(patients_by_collection.items()):
         available = sorted(patients)
-        ranked = sorted(
-            available,
-            key=lambda patient_id: (
-                hashlib.sha256(f"{SUBSET_ALGORITHM}\0{seed}\0{collection}\0{patient_id}".encode("utf-8")).digest(),
-                patient_id,
-            ),
-        )
+        ranked = _rank_subset_patients(available, collection, seed)
         selected = tuple(sorted(ranked[:count]))
         selected_by_collection[collection] = set(selected)
         details.append({

@@ -10,6 +10,7 @@ from lib.dicom import (
 )
 from lib.logging import setup_logger
 from lib.data.audit import DicomAudit
+from lib.data.inventory import record_preprocessing_subset_outcome
 import os
 import csv
 
@@ -24,6 +25,7 @@ class DicomDataset:
             "LIDC-IDRI",
         ],
         logger=None,
+        subset_plan=None,
     ) -> None:
         self.root_dirpath = Path(root_dir)
         self.accepted_datasets = accepted_datasets
@@ -32,6 +34,8 @@ class DicomDataset:
         self.audit = DicomAudit()
         self.selection_annotations = {}
         self._audit_root = self.root_dirpath.absolute()
+        self.subset_plan = subset_plan
+        self.event_journal = subset_plan.get("event_journal") if subset_plan is not None else None
 
     def __iter__(self):
         return iter(self.dataset.keys())
@@ -60,72 +64,117 @@ class DicomDataset:
         self.audit = DicomAudit()
         self.dataset = defaultdict(self._create_default_patient_dict)
 
-        datasets_bar = tqdm(self.accepted_datasets)
-        for dataset_name in datasets_bar:
-            datasets_bar.set_description(dataset_name)
-            dataset_path = self.root_dirpath / dataset_name
-            self.logger.debug(f"including data inside '{dataset_path}'...")
-            single_dataset_bar = tqdm(list(os.walk(dataset_path)))
-            for dirpath, dirnames, filenames in single_dataset_bar:
-                single_dataset_bar.set_description(f"{dataset_name}")
-                if not filenames:
-                    continue
-                dcm_paths = list(Path(dirpath).glob("*.dcm"))
-                if not dcm_paths:
-                    continue
-                #self.logger.warning(
-                #    f"Begiinning processing directory '{dirpath}' with {len(dcm_paths)} DICOM files"
-                #)
-                patient_id = None
-                try:
-                    directory = DicomDirectory(dirpath)
-                    directory.source_root = self._audit_root
-                    patient_id: str = directory.dataset_agnostic_patient_id
-                    if directory.is_multiview:
-                        self[patient_id]["multiview"].append(directory)
-                    if directory.is_ct:
-                        if directory.is_valid_scan and directory.is_axial:
-                            self.dataset[patient_id]["cts"].append(directory)
-                    if directory.is_singleview:
-                        self[patient_id]["xrays"].append(directory)
-                except Exception as e:
-                    self.logger.warning(
-                        f"Error processing directory '{dirpath}' with {len(dcm_paths)} DICOM files: {e}"
-                    )
-                    failure = {
-                        "stage": "directory_classification",
-                        "exception_type": type(e).__name__,
-                        "message": str(e),
-                    }
-                    self.audit.add_series(
-                        path=str(Path(dirpath).absolute()),
-                        patient_id=patient_id,
-                        expected_patient=patient_id is not None,
-                        dataset=dataset_name,
-                        file_paths=[],
-                        file_count=len(dcm_paths),
-                        files_not_verified=len(dcm_paths),
-                        read_status="read_failed",
-                        metadata_status="not_verified",
-                        eligibility_status="blocked",
-                        selection_status="not_evaluated",
-                        reason="directory_classification_failed",
-                        errors=[failure],
-                    )
-                    continue
-                # Observational failures must never enter the classification/exclusion path.
-                try:
-                    self._record_directory_inventory(directory, dirpath, dataset_name, dcm_paths, patient_id)
-                except Exception as exc:
-                    self.audit.errors.append({
-                        "stage": "metadata_capture", "path": str(dirpath),
-                        "patient_id": patient_id, "exception_type": type(exc).__name__,
-                        "message": str(exc),
+        if self.subset_plan is None:
+            datasets_bar = tqdm(self.accepted_datasets)
+            for dataset_name in datasets_bar:
+                datasets_bar.set_description(dataset_name)
+                dataset_path = self.root_dirpath / dataset_name
+                self.logger.debug(f"including data inside '{dataset_path}'...")
+                single_dataset_bar = tqdm(list(os.walk(dataset_path)))
+                for dirpath, _, filenames in single_dataset_bar:
+                    single_dataset_bar.set_description(f"{dataset_name}")
+                    dcm_paths = list(Path(dirpath).glob("*.dcm")) if filenames else []
+                    if dcm_paths:
+                        self._load_directory(dirpath, dataset_name, dcm_paths)
+                single_dataset_bar.close()
+            datasets_bar.close()
+        else:
+            dataset_name = self.accepted_datasets[0]
+            patient_roots = self.subset_plan["patient_roots_by_id"]
+            root_sources = self.subset_plan["patient_root_sources"]
+            roots = sorted(
+                (patient_id, root, root_sources[str(root)])
+                for patient_id, paths in patient_roots.items()
+                for root in paths
+            )
+            for patient_id, patient_root, expected_sources in tqdm(roots):
+                start_series = len(self.audit.series_by_patient.get(patient_id, []))
+                start_errors = len(self.audit.errors)
+                for dirpath, _, filenames in os.walk(patient_root):
+                    dcm_paths = list(Path(dirpath).glob("*.dcm")) if filenames else []
+                    if dcm_paths:
+                        if any(path.is_symlink() for path in dcm_paths):
+                            self.audit.add_series(
+                                patient_id=patient_id, collection=expected_sources[0],
+                                path=str(dirpath), read_status="read_failed",
+                                reason="linked_dicom_not_opened", file_paths=[],
+                            )
+                            continue
+                        self._load_directory(
+                            dirpath, dataset_name, dcm_paths,
+                            expected_patient_id=patient_id,
+                        )
+                new_series = self.audit.series_by_patient.get(patient_id, [])[start_series:]
+                loaded_series = sum(row.get("read_status") == "read_ok" for row in new_series)
+                failed_series = sum(row.get("read_status") == "read_failed" for row in new_series)
+                if self.event_journal is not None:
+                    self.event_journal.append({
+                        "patient_id": patient_id,
+                        "source": expected_sources[0],
+                        "stage": "directory_discovery",
+                        "status": "completed",
+                        "series_loaded": loaded_series,
+                        "series_failed": failed_series,
+                        "audit_errors": len(self.audit.errors) - start_errors,
                     })
-                    self.logger.warning(f"Audit metadata unavailable for '{dirpath}': {exc}")
-            single_dataset_bar.close()
         self.logger.info("Success!\n\n")
-        datasets_bar.close()
+        if self.event_journal is not None:
+            self.event_journal.flush()
+
+    def _load_directory(
+        self, dirpath, dataset_name, dcm_paths, expected_patient_id=None
+    ):
+        patient_id = expected_patient_id
+        try:
+            directory = DicomDirectory(dirpath)
+            directory.source_root = self._audit_root
+            actual_patient_id = directory.dataset_agnostic_patient_id
+            if expected_patient_id is not None and actual_patient_id != expected_patient_id:
+                raise ValueError(
+                    f"Indexed patient identity {expected_patient_id} does not match DICOM identity {actual_patient_id}"
+                )
+            patient_id = actual_patient_id
+            if directory.is_multiview:
+                self[patient_id]["multiview"].append(directory)
+            if directory.is_ct and directory.is_valid_scan and directory.is_axial:
+                self.dataset[patient_id]["cts"].append(directory)
+            if directory.is_singleview:
+                self[patient_id]["xrays"].append(directory)
+        except Exception as exc:
+            self.logger.warning(
+                f"Error processing directory '{dirpath}' with {len(dcm_paths)} DICOM files: {exc}"
+            )
+            failure = {
+                "stage": "directory_classification",
+                "exception_type": type(exc).__name__,
+                "message": str(exc),
+            }
+            self.audit.add_series(
+                path=str(Path(dirpath).absolute()),
+                patient_id=patient_id,
+                expected_patient=patient_id is not None,
+                dataset=dataset_name,
+                file_paths=[],
+                file_count=len(dcm_paths),
+                files_not_verified=len(dcm_paths),
+                read_status="read_failed",
+                metadata_status="not_verified",
+                eligibility_status="blocked",
+                selection_status="not_evaluated",
+                reason="directory_classification_failed",
+                errors=[failure],
+            )
+            return
+
+        try:
+            self._record_directory_inventory(directory, dirpath, dataset_name, dcm_paths, patient_id)
+        except Exception as exc:
+            self.audit.errors.append({
+                "stage": "metadata_capture", "path": str(dirpath),
+                "patient_id": patient_id, "exception_type": type(exc).__name__,
+                "message": str(exc),
+            })
+            self.logger.warning(f"Audit metadata unavailable for '{dirpath}': {exc}")
 
     def _record_directory_inventory(self, directory, dirpath, dataset_name, dcm_paths, patient_id):
         header = directory.header
@@ -202,8 +251,7 @@ class DicomDataset:
         """
         Sorts the datasets based on their number of slices and removes invalid CTs
         """
-        if not self.dataset:
-            raise ValueError("The dataset haven't been loaded yet")
+        self._ensure_loaded()
         self.logger.info("Filtering invalid CTs and sorting by the amount of slices...")
 
         annotation_path = Path("data/patient-selection-annotation.json")
@@ -215,20 +263,8 @@ class DicomDataset:
         dataset_bar = tqdm(sorted(self.keys()))
         for patient in dataset_bar:
             dataset_bar.set_description(patient)
-            if (
-                not self[patient]
-                or self[patient] == self._create_default_patient_dict()
-            ):
-                raise ValueError(f"The dataset {patient} is empty")
-            if patient not in selection_annotations.keys():
-                self._record_patient_selection(patient, "not_selected", "missing_selection_annotation")
-                del self[patient]
+            if not self._filter_patient(patient, selection_annotations):
                 continue
-            if selection_annotations[patient] != "selected":
-                self._record_patient_selection(patient, "excluded", "patient_selection_annotation")
-                del self[patient]
-                continue
-            self._record_patient_selection(patient, "selected", None)
             ct_scans: list[CTScanDirectory] = self[patient]["cts"]
             singleview_dirs: list[SingleViewXRayDirectory] = self[patient]["xrays"]
             multiview_dirs: list[MultiviewXRayDirectory] = self[patient]["multiview"]
@@ -263,6 +299,57 @@ class DicomDataset:
             discovered_patient_ids, tuple(self.keys()), selection_annotations
         )
         self.selection_preservation["reference_sha256"] = self.selection_annotation_sha256
+        self._record_unobserved_subset_outcomes(discovered_patient_ids)
+        if self.event_journal is not None:
+            self.event_journal.flush()
+
+    def _ensure_loaded(self):
+        if not self.dataset and self.subset_plan is None:
+            raise ValueError("The dataset haven't been loaded yet")
+
+    def _record_unobserved_subset_outcomes(self, discovered_patient_ids):
+        if self.subset_plan is None:
+            return
+        for patient in self.subset_plan["selected_patient_ids"]:
+            if patient in discovered_patient_ids:
+                continue
+            rows = self.audit.series_by_patient.get(patient, [])
+            failed_read = any(row.get("read_status") == "read_failed" for row in rows)
+            status = "failed" if failed_read or not rows else "discarded"
+            reason = next(
+                (row.get("reason") for row in rows if row.get("reason")),
+                "no_indexed_dicom_directory" if not rows else "no_eligible_series",
+            )
+            self._record_subset_outcome(
+                patient, status, "directory_classification" if failed_read else "discovery", reason
+            )
+        if self.event_journal is not None:
+            self.event_journal.flush()
+
+    def _filter_patient(self, patient, selection_annotations):
+        if not self[patient] or self[patient] == self._create_default_patient_dict():
+            if self.subset_plan is None:
+                raise ValueError(f"The dataset {patient} is empty")
+            self._discard_patient(patient, "excluded", "no_eligible_series", "filter")
+            return False
+        if patient not in selection_annotations:
+            self._discard_patient(
+                patient, "not_selected", "missing_selection_annotation", "patient_selection"
+            )
+            return False
+        if selection_annotations[patient] != "selected":
+            self._discard_patient(
+                patient, "excluded", "patient_selection_annotation", "patient_selection"
+            )
+            return False
+        self._record_patient_selection(patient, "selected", None)
+        self._record_subset_stage(patient, "filter", "passed", None)
+        return True
+
+    def _discard_patient(self, patient, selection_status, reason, stage):
+        self._record_patient_selection(patient, selection_status, reason)
+        self._record_subset_outcome(patient, "discarded", stage, reason)
+        del self[patient]
 
     def _record_patient_selection(self, patient_id, status, reason):
         row = self.audit.patients_by_id.get(patient_id)
@@ -272,6 +359,21 @@ class DicomDataset:
             row["patient_selection_status"] = status
             if status != "selected":
                 row.update(selection_status=status, selection_reason=reason)
+
+    def _record_subset_outcome(self, patient_id, status, stage, reason):
+        sources = record_preprocessing_subset_outcome(
+            self.subset_plan, patient_id, status, self.event_journal, stage, reason
+        )
+        return sources
+
+    def _record_subset_stage(self, patient_id, stage, status, reason):
+        if self.subset_plan is None or self.event_journal is None:
+            return
+        for source in self.subset_plan["selected_sources_by_patient"].get(patient_id, ()):
+            self.event_journal.append({
+                "patient_id": patient_id, "source": source,
+                "stage": stage, "status": status, "reason": reason,
+            })
 
     def clear_cache(self):
         for patient in self:

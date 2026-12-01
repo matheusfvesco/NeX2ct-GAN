@@ -11,7 +11,14 @@ import pytest
 
 from lib.data.audit import DicomAudit
 from lib.data.cohort import Cohort, SPLIT_FILES
-from lib.data.inventory import annotated_view_paths, read_authorized_index, select_subset_by_dataset
+from lib.data.inventory import (
+    annotated_view_paths,
+    plan_preprocessing_subset,
+    preprocessing_subset_context,
+    read_authorized_index,
+    record_preprocessing_subset_outcome,
+    select_subset_by_dataset,
+)
 
 
 class CohortStub:
@@ -21,8 +28,10 @@ class CohortStub:
         return (raw, "matched") if raw in self.memberships else (None, "outside_all_splits")
 
 
-def write_index(root, rows):
+def write_index(root, rows, sources=()):
     root.mkdir(parents=True, exist_ok=True)
+    for source in sources:
+        (root / source).mkdir(exist_ok=True)
     with (root / "metadata.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream)
         writer.writerow(["Series UID", "Collection", "Subject ID", "Study UID", "Modality", "Number of Images", "File Location"])
@@ -104,6 +113,117 @@ def test_subset_limits_inventory_before_enumerating_unselected_patient_paths(tmp
     assert series["metadata"]["patient_id"] == "included"
     assert len(audit.files) == 1
     assert audit.series[0]["reason"] == "not_selected_by_subset"
+
+
+def test_preprocessing_subset_selects_before_dicoms_and_keeps_all_series(tmp_path):
+    data_root = tmp_path / "data"
+    rows = []
+    for patient in ("p1", "p2", "p3"):
+        patient_root = data_root / "source-a" / patient
+        (patient_root / "series-one").mkdir(parents=True)
+        (patient_root / "series-one" / "slice.dcm").touch()
+        rows.append((f"{patient}-1", "source-a", patient, "study", "CT", 1,
+                     f"./source-a/{patient}/series-one"))
+    # Duplicate indexed series do not create extra patient candidates.
+    rows.append(rows[0])
+    rows.append(("shared-series", "source-b", "p1", "study", "CT", 1,
+                 "./source-b/p1/series-two"))
+    (data_root / "source-b" / "p1" / "series-two").mkdir(parents=True)
+    write_index(data_root, rows, ("source-a", "source-b", "source-c"))
+
+    plan = plan_preprocessing_subset(data_root, ["."], 3)
+
+    assert plan["summary"]["source-a"]["candidate_count"] == 3
+    assert plan["summary"]["source-a"]["selected_count"] == 3
+    assert plan["summary"]["source-b"]["selected_count"] == 1
+    assert plan["summary"]["source-c"]["selected_count"] == 0
+    assert plan["selected_sources_by_patient"]["p1"] == ["source-a", "source-b"]
+    assert plan["patient_roots_by_id"]["p1"] == [
+        data_root / "source-a" / "p1", data_root / "source-b" / "p1"
+    ]
+    assert plan["patient_root_sources"][str(data_root / "source-a" / "p1")] == ["source-a"]
+    assert len(plan["selected_patient_ids"]) <= 5
+
+
+def test_preprocessing_subset_is_reproducible_when_index_rows_are_reordered(tmp_path):
+    data_root = tmp_path / "data"
+    rows = [(f"s-{i}", "source", f"p{i}", "study", "CT", 1,
+             f"./source/p{i}/series") for i in range(8)]
+    write_index(data_root, rows, ("source",))
+
+    first = plan_preprocessing_subset(data_root, ["."], 3)
+    write_index(data_root, list(reversed(rows)), ("source",))
+    second = plan_preprocessing_subset(data_root, ["."], 3)
+
+    assert first["selected_by_source"] == second["selected_by_source"]
+    assert first["index_hashes"] != second["index_hashes"]
+
+
+def test_preprocessing_subset_uses_existing_dataset_patient_id_normalization(tmp_path):
+    data_root = tmp_path / "data"
+    rows = [
+        ("series-a", "MIDRC-RICORD-1A", "MIDRC-RICORD-1A-123", "study", "CT", 1,
+         "./MIDRC-RICORD-1A/MIDRC-RICORD-1A-123/series-a"),
+        ("series-b", "MIDRC-RICORD-1B", "MIDRC-RICORD-1B-123", "study", "CT", 1,
+         "./MIDRC-RICORD-1B/MIDRC-RICORD-1B-123/series-b"),
+    ]
+    write_index(data_root, rows, ("MIDRC-RICORD-1A", "MIDRC-RICORD-1B"))
+
+    plan = plan_preprocessing_subset(data_root, ["."], 1)
+
+    assert plan["selected_patient_ids"] == ["123", "MIDRC-RICORD-1B-123"]
+
+
+def test_preprocessing_subset_rejects_ambiguous_index_paths_before_dicom_read(tmp_path):
+    data_root = tmp_path / "data"
+    write_index(
+        data_root,
+        [("s", "source", "patient", "study", "CT", 1, "../outside/patient/series")],
+        ("source",),
+    )
+
+    with pytest.raises(ValueError, match="escapes the dataset root"):
+        plan_preprocessing_subset(data_root, ["."], 1)
+
+
+def test_preprocessing_subset_outcome_is_counted_for_each_selected_source(tmp_path):
+    data_root = tmp_path / "data"
+    rows = [("a", "source-a", "shared", "study", "CT", 1, "./source-a/shared/a"),
+            ("b", "source-b", "shared", "study", "CT", 1, "./source-b/shared/b")]
+    write_index(data_root, rows, ("source-a", "source-b"))
+    plan = plan_preprocessing_subset(data_root, ["."], 1)
+
+    record_preprocessing_subset_outcome(plan, "shared", "discarded")
+
+    for source in ("source-a", "source-b"):
+        assert plan["summary"][source]["discarded"] == 1
+        assert plan["summary"][source]["pending"] == 0
+
+
+def test_preprocessing_subset_rejects_patient_root_alias(tmp_path):
+    indexed = tmp_path / "source" / "selected"
+    other = indexed.with_name("other")
+    (other / "series").mkdir(parents=True)
+    indexed.symlink_to(other, target_is_directory=True)
+    write_index(tmp_path, [("s", "source", "selected", "study", "CT", 1,
+                            "./source/selected/series")])
+
+    with pytest.raises(ValueError, match="leaves the patient directory"):
+        plan_preprocessing_subset(tmp_path, ["."], 1)
+
+
+def test_preprocessing_subset_context_extends_existing_source_hashes(tmp_path):
+    data_root = tmp_path / "data"
+    write_index(data_root, [("s", "source", "patient", "study", "CT", 1, "./source/patient/series")], ("source",))
+    plan = plan_preprocessing_subset(data_root, ["."], 1)
+    original_hashes = {"preprocess.py": "preprocess-sha", "lib/data/dicom.py": "dicom-sha"}
+
+    source_root = Path(__file__).resolve().parents[1]
+    context = preprocessing_subset_context(plan, 1, source_root, original_hashes)
+
+    assert context["processing_source_sha256"]["preprocess.py"] == "preprocess-sha"
+    assert context["processing_source_sha256"]["lib/data/dicom.py"] == "dicom-sha"
+    assert "lib/data/inventory.py" in context["processing_source_sha256"]
 
 
 def test_subset_does_not_abort_on_external_index_rows_but_full_run_does(tmp_path):
