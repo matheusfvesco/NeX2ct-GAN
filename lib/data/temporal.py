@@ -89,6 +89,7 @@ def _source_comparison(left, right):
 def parse_acquisition_time(dataset):
     """Prefer DT, fall back to DA/TM if invalid, expose disagreement and raw sources."""
     dt = str(dataset.get("AcquisitionDateTime") or "").strip()
+    frame_dt = str(dataset.get("FrameAcquisitionDateTime") or "").strip()
     da = str(dataset.get("AcquisitionDate") or "").strip()
     tm = str(dataset.get("AcquisitionTime") or "").strip()
     offset = str(dataset.get("TimezoneOffsetFromUTC") or "").strip()
@@ -103,6 +104,8 @@ def parse_acquisition_time(dataset):
                             "error": "Invalid AcquisitionDate/AcquisitionTime combination", "timezone": None})
         else:
             sources.append(_read_source(raw, "AcquisitionDate+AcquisitionTime" if tm else "AcquisitionDate", offset))
+    if not dt and not da and not tm and frame_dt:
+        sources.append(_read_source(frame_dt, "FrameAcquisitionDateTime", offset))
     usable = [source for source in sources if source["status"] != "invalid"]
     resolved = [source for source in usable if source["parsed"] is not None]
     chosen = (resolved or usable)[0] if usable else (sources[0] if sources else {
@@ -115,7 +118,8 @@ def parse_acquisition_time(dataset):
         comparison = "incomparable_timezone"
     result = {**chosen, "sources": sources, "source_comparison": comparison,
               "fallback_used": bool(sources and chosen is not sources[0]),
-              "raw_fields": {"AcquisitionDateTime": dt or None, "AcquisitionDate": da or None,
+               "raw_fields": {"AcquisitionDateTime": dt or None, "FrameAcquisitionDateTime": frame_dt or None,
+                               "AcquisitionDate": da or None,
                               "AcquisitionTime": tm or None, "TimezoneOffsetFromUTC": offset or None},
               "alternatives": {key: str(dataset.get(key)) for key in ("StudyDate", "StudyTime", "SeriesDate", "SeriesTime", "ContentDate", "ContentTime") if dataset.get(key)}}
     if comparison == "conflict":
@@ -153,6 +157,8 @@ def acquisition_distance(left, right):
 OBSERVATION_FIELDS = (
     "StudyInstanceUID", "SeriesInstanceUID", "SOPInstanceUID",
     "AcquisitionDateTime", "AcquisitionDate", "AcquisitionTime", "TimezoneOffsetFromUTC",
+    "FrameAcquisitionDateTime",
+    "LongitudinalTemporalInformationModified",
     "StudyDate", "StudyTime", "SeriesDate", "SeriesTime", "ContentDate", "ContentTime",
     "PatientPosition", "PatientOrientation", "TreatmentDate", "TreatmentTime",
     "ImagePositionPatient",
@@ -163,7 +169,7 @@ OBSERVATION_FIELDS = (
 
 def observe_dataset(dataset, path, *, ct_series=False):
     """Observe an already-read dataset; malformed optional tags cannot reject an image."""
-    from lib.data.respiratory import AUXILIARY_TAGS, PHASE_TAGS, TEXT_FIELDS, extract_respiratory_evidence
+    from lib.data.respiratory import AUXILIARY_TAGS, PERCENTAGE_TAGS, PHASE_TAGS, TEXT_FIELDS, extract_respiratory_evidence
 
     record = {"path": str(path), "metadata": {}, "field_status": {}, "metadata_errors": []}
     for field in OBSERVATION_FIELDS:
@@ -186,7 +192,7 @@ def observe_dataset(dataset, path, *, ct_series=False):
     if ct_series:
         # Only general header fields: never traverse functional groups or frames.
         general_fields = {}
-        for field in (*PHASE_TAGS, *AUXILIARY_TAGS, *TEXT_FIELDS):
+        for field in (*PHASE_TAGS, *PERCENTAGE_TAGS, *AUXILIARY_TAGS, *TEXT_FIELDS):
             try:
                 general_fields[field] = dataset.get(field)
             except Exception as exc:
@@ -206,9 +212,83 @@ def observe_ct_series_header(dataset, series_path):
     return record
 
 
+def summarize_ct_acquisition(observations, expected_count, observed_instances=None):
+    """Summarize observed acquisition endpoints without asserting complete bounds."""
+    usable = [row for row in observations if row.get("parsed") is not None
+              and row.get("status") not in {"invalid", "conflict", "missing"}]
+    result = {
+        "status": "observed" if usable else "unavailable",
+        "instances_expected": expected_count,
+        "instances_inspected": len(observations) if observed_instances is None else observed_instances,
+        "time_observations_total": len(observations),
+        "time_observations_usable": len(usable),
+        "instances_without_usable_time": (None if any("frame_index" in row for row in observations)
+                                          else max(0, expected_count - len(usable))),
+        "observation_level": "frame" if any("frame_index" in row for row in observations) else "instance",
+        "longitudinal_temporal_information_modified_values": sorted({
+            row["longitudinal_temporal_information_modified"] for row in observations
+            if row.get("longitudinal_temporal_information_modified") is not None
+        }),
+        "first_observed": None, "last_observed": None,
+        "acquisition_start_confirmed": False, "acquisition_end_confirmed": False,
+    }
+    if not usable:
+        return result
+    bases = {row["parsed"].utcoffset() is not None if isinstance(row["parsed"], datetime) else "date"
+             for row in usable}
+    precisions = {row.get("precision") for row in usable}
+    if len(bases) != 1:
+        result.update(status="incomparable_observations", reason="mixed_timezone_or_calendar_basis")
+        return result
+    common_precision = min((row["precision"] for row in usable), key=PRECISIONS.index)
+    def ordering_key(row):
+        value = row["parsed"]
+        if isinstance(value, date) and not isinstance(value, datetime):
+            return (value.year, value.month, value.day)
+        if value.utcoffset() is not None:
+            value = value.astimezone(timezone.utc)
+        components = (value.year, value.month, value.day, value.hour, value.minute, value.second, value.microsecond)
+        return components[:PRECISIONS.index(common_precision) + 1]
+    try:
+        ordered = sorted(usable, key=ordering_key)
+    except TypeError:
+        result.update(status="incomparable_observations", reason="timestamps_not_comparable")
+        return result
+    def endpoint(row):
+        return dict(row)
+    result.update(
+        first_observed=endpoint(ordered[0]), last_observed=endpoint(ordered[-1]),
+        common_precision=common_precision,
+        time_basis="absolute" if True in bases else "local_nominal" if False in bases else "calendar",
+        status="observed_range" if len(usable) > 1 else "single_observation",
+    )
+    return result
+
+
+def frame_acquisition_observations(dataset):
+    """Read frame acquisition times from Enhanced DICOM functional groups."""
+    offset = dataset.get("TimezoneOffsetFromUTC")
+    values = []
+    for index, group in enumerate(dataset.get("PerFrameFunctionalGroupsSequence") or []):
+        frame_value = group.get("FrameAcquisitionDateTime")
+        if not frame_value:
+            for item in group.get("FrameContentSequence") or []:
+                frame_value = item.get("FrameAcquisitionDateTime")
+                if frame_value:
+                    break
+        if frame_value:
+            observation = parse_acquisition_time({
+                "FrameAcquisitionDateTime": str(frame_value), "TimezoneOffsetFromUTC": offset,
+            })
+            observation["frame_index"] = index
+            values.append(observation)
+    return values
+
+
 def temporal_observation(candidate):
     """Restore a timestamp from raw DICOM fields after JSON serialization."""
-    temporal = candidate.get("temporal") or {}
+    summary = candidate.get("temporal_summary")
+    temporal = (summary.get("first_observed") if summary is not None else candidate.get("temporal")) or {}
     raw_fields = temporal.get("raw_fields")
     if raw_fields:
         return parse_acquisition_time(raw_fields)
@@ -235,32 +315,47 @@ def temporal_observation(candidate):
     }
 
 
-def observed_interval(ct, radiograph, evidence=None):
-    """Calculate RX minus CT only with explicit, sourced cross-exam comparability."""
-    result = {"status": "unavailable", "value": None, "unit": None, "precision": None}
-    if not ct or not radiograph:
-        return {**result, "reason": "selected_exam_missing"}
-    if ct.get("record_format") not in {None, "ct_series_header_v1"}:
-        return {**result, "reason": "unsupported_ct_record_format"}
-    if ct.get("temporal_scope") not in {"series_assumed_from_representative_header", "series"}:
-        return {**result, "reason": "ct_series_temporal_reference_not_defined"}
-    left = temporal_observation(radiograph)
-    right = temporal_observation(ct)
-    result.update(left_source=left["source"], right_source=right["source"],
-                  sign_convention="rx_minus_ct", comparability_evidence=evidence)
+def _calculate_interval(left, right, evidence, result):
     if any(row["parsed"] is None or row["status"] in {"missing", "invalid", "conflict"}
            or row["fallback_used"] for row in (left, right)):
         return {**result, "reason": "timestamps_missing_invalid_or_conflicting"}
-    if not evidence or not evidence.get("source") or evidence.get("calendar_comparable") is not True:
-        return {**result, "reason": "calendar_comparability_not_demonstrated"}
     a, b = left["parsed"], right["parsed"]
     if left["precision"] != right["precision"]:
         return {**result, "reason": "incompatible_precision"}
     if left["precision"] == "day":
+        if not evidence or not evidence.get("source") or evidence.get("calendar_comparable") is not True:
+            return {**result, "reason": "calendar_comparability_not_demonstrated"}
         return {**result, "status": "available", "reason": None, "kind": "calendar_date",
                 "value": (a - b).days, "unit": "day", "precision": "day"}
-    if evidence.get("instant_comparable") is not True or a.utcoffset() is None or b.utcoffset() is None:
+    if a.utcoffset() is None and b.utcoffset() is None:
+        if (evidence or {}).get("local_time_comparable") is False:
+            return {**result, "reason": "local_time_comparability_not_demonstrated"}
+        return {**result, "status": "available", "reason": None, "kind": "nominal_local_time",
+                "value": (a - b).total_seconds(), "unit": "second", "precision": left["precision"],
+                "resolution_seconds": max(left["resolution_seconds"], right["resolution_seconds"])}
+    if not evidence or not evidence.get("source") or evidence.get("instant_comparable") is not True or a.utcoffset() is None or b.utcoffset() is None:
         return {**result, "reason": "instant_comparability_not_demonstrated"}
     return {**result, "status": "available", "reason": None, "kind": "instant",
             "value": (a - b).total_seconds(), "unit": "second", "precision": left["precision"],
             "resolution_seconds": max(left["resolution_seconds"], right["resolution_seconds"])}
+
+
+def observed_interval(ct, radiograph, evidence=None, *, sign="rx_minus_ct"):
+    """Calculate a signed interval only with explicit, sourced comparability."""
+    result = {"status": "unavailable", "value": None, "unit": None, "precision": None,
+              "sign_convention": sign,
+              "comparability_evidence": evidence}
+    if not ct or not radiograph:
+        return {**result, "reason": "selected_exam_missing"}
+    if ct.get("record_format") not in {None, "ct_series_header_v1"}:
+        return {**result, "reason": "unsupported_ct_record_format"}
+    if sign != "lateral_minus_frontal" and ct.get("temporal_scope") not in {
+        "series_assumed_from_representative_header", "series", "used_instance_acquisition_observations",
+    }:
+        return {**result, "reason": "ct_series_temporal_reference_not_defined"}
+    if "temporal_summary" in ct and not ct["temporal_summary"].get("first_observed"):
+        return {**result, "reason": "used_ct_acquisition_reference_unavailable"}
+    left = temporal_observation(radiograph)
+    right = temporal_observation(ct)
+    result.update(left_source=left["source"], right_source=right["source"])
+    return _calculate_interval(left, right, evidence, result)

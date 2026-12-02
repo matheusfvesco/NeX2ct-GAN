@@ -158,7 +158,7 @@ def test_respiratory_multiframe_preserves_scope_without_calling_multiple_phases_
     result = extract_respiratory_evidence(ds, path="selected.dcm", series_instance_uid="series")
     assert result["multiple_phase_values"]
     assert not result["conflicting_sources"]
-    assert {row["location"] for row in result["phase_evidence"]} == {
+    assert {row["location"] for row in result["percentage_evidence"]} == {
         "frame[0].RespiratorySynchronizationSequence[0]", "frame[1].RespiratorySynchronizationSequence[0]",
     }
     assert result["series_instance_uid"] == "series"
@@ -188,8 +188,136 @@ def test_respiratory_audit_reuses_the_selected_representative_header(monkeypatch
     def forbidden(*args, **kwargs):
         raise AssertionError("the selected header is already available")
     monkeypatch.setattr("lib.data.respiratory.pydicom.dcmread", forbidden)
-    result = audit_selected_exams({"ct": candidate})
-    assert result["ct"]["evidence"][0]["status"] == "explicit_dicom"
+    result = audit_selected_exams({"ct": candidate, "frontal": {"clinical": True}})
+    assert result["ct"]["evidence"][0]["evidence_type"] == "phase_evidence"
+    assert result["ct"]["instances_inspected"] == 1
+
+
+def test_respiratory_audit_reads_all_used_ct_headers_only_for_clinical_pairs(monkeypatch):
+    from lib.data.respiratory import audit_selected_exams
+
+    reads = []
+    def read(path, *, stop_before_pixels):
+        reads.append((path, stop_before_pixels))
+        return {"StartingRespiratoryPhase": "INSPIRATION"}
+    monkeypatch.setattr("lib.data.respiratory.pydicom.dcmread", read)
+    selected = {"ct": {"instances": [{"path": "slice-1.dcm"}, {"path": "slice-2.dcm"}]},
+                "frontal": {"clinical": True, "instances": [{"path": "frontal.dcm"}]}}
+    result = audit_selected_exams(selected)
+    assert len(reads) == 3
+    assert all(stop for _, stop in reads)
+    assert result["ct"]["instances_inspected"] == 2
+    assert result["ct"]["evidence"][0]["instance_count"] == 2
+
+    from lib.data.respiratory import compare_respiratory_states
+
+    partial_ct = {**result["ct"], "instances_inspected": 1}
+    comparison = compare_respiratory_states(partial_ct, result["frontal"])
+    assert (comparison["status"], comparison["reason"]) == ("indeterminate", "incomplete_inspection")
+
+
+def test_respiratory_text_specific_series_description_beats_ambiguous_protocol():
+    from lib.data.respiratory import compare_respiratory_states
+
+    from lib.data.respiratory import extract_respiratory_evidence
+    ct = extract_respiratory_evidence({
+        "SeriesDescription": "EXPIRATION", "ProtocolName": "HI RES CHEST SUPINE INPIRATION/EXPIRATION",
+    })
+    rx = extract_respiratory_evidence({"SeriesDescription": "EXPIRATION"})
+    assert ct["textual_state_evidence"] == [{
+        "field": "SeriesDescription", "states": ["expiration"], "status": "explicit",
+    }]
+    assert compare_respiratory_states({"evidence": ct["textual_state_evidence"]},
+                                      {"evidence": rx["textual_state_evidence"]})["status"] == "concordant"
+    inspiration = extract_respiratory_evidence({"SeriesDescription": "INSPIRATION"})
+    assert compare_respiratory_states({"evidence": ct["textual_state_evidence"]},
+                                      {"evidence": inspiration["textual_state_evidence"]})["status"] == "discordant"
+    ambiguous = extract_respiratory_evidence({"ProtocolName": "INPIRATION/EXPIRATION"})
+    assert ambiguous["textual_state_evidence"][0]["status"] == "ambiguous"
+    assert compare_respiratory_states({"evidence": ambiguous["textual_state_evidence"]},
+                                      {"evidence": rx["textual_state_evidence"]})["status"] == "indeterminate"
+    conflicting = extract_respiratory_evidence({"SeriesDescription": "EXPIRATION", "ImageComments": "INSPIRATION"})
+    assert conflicting["conflicting_textual_states"]
+    assert compare_respiratory_states({"evidence": conflicting["textual_state_evidence"]},
+                                      {"evidence": rx["textual_state_evidence"]})["status"] == "indeterminate"
+
+
+def test_respiratory_phase_terms_and_percentage_remain_distinct():
+    from lib.data.respiratory import compare_respiratory_states
+
+    result = extract_respiratory_evidence({
+        "StartingRespiratoryPhase": "MAXIMUM", "NominalPercentageOfRespiratoryPhase": 25,
+    })
+    assert result["phase_evidence"][0]["value"] == "MAXIMUM"
+    assert result["percentage_evidence"][0]["unit"] == "nominal_percent_of_respiratory_interval"
+    minimum = extract_respiratory_evidence({"StartingRespiratoryPhase": "MINIMUM"})
+    structured = lambda rows: {"evidence": [
+        {**item, "evidence_type": "phase_evidence"} for item in rows
+    ]}
+    assert compare_respiratory_states(structured(result["phase_evidence"]),
+                                      structured(minimum["phase_evidence"]))["status"] == "indeterminate"
+    assert any(item["indicator"] == "textual_percentage"
+               for item in extract_respiratory_evidence({"SeriesDescription": "Gated 0.0%A"})["textual_evidence"])
+
+
+def test_source_record_audits_used_ct_headers_and_reuses_representative(tmp_path, monkeypatch):
+    from lib.io import PatientDataStorer
+
+    class Header(dict):
+        pass
+
+    paths = [tmp_path / "slice-1.dcm", tmp_path / "slice-2.dcm"]
+    representative = Header(
+        StartingRespiratoryPhase="INSPIRATION", AcquisitionDateTime="20240101120000",
+        StudyInstanceUID="study", SeriesInstanceUID="series",
+        LongitudinalTemporalInformationModified="MODIFIED",
+    )
+    representative.filename = str(paths[0])
+    second = Header(
+        StartingRespiratoryPhase="EXPIRATION", AcquisitionDateTime="20240101121000",
+    )
+    reads = []
+    def read(path, *, stop_before_pixels):
+        reads.append((path, stop_before_pixels))
+        return second
+    monkeypatch.setattr("lib.data.respiratory.pydicom.dcmread", read)
+    ct_scan = SimpleNamespace(
+        header=representative, path_directory=tmp_path, source_root=tmp_path,
+        dataset="collection", series_summary={}, _used_dicom_paths=paths,
+    )
+    clinical = {
+        "path": str(tmp_path / "frontal.dcm"), "temporal": {},
+        "respiratory_evidence": extract_respiratory_evidence({"StartingRespiratoryPhase": "INSPIRATION"}),
+    }
+    storer = PatientDataStorer.__new__(PatientDataStorer)
+    records = storer._build_source_records(
+        ct_scan, representative, SimpleNamespace(source_metadata=clinical),
+        SimpleNamespace(source_metadata=None),
+    )
+    assert reads == [(str(paths[1]), True)]
+    assert {row["value"] for row in records["ct"]["respiratory_audit"]["ct"]["evidence"]
+            if row.get("keyword") == "StartingRespiratoryPhase"} == {"INSPIRATION", "EXPIRATION"}
+    assert records["ct"]["temporal_summary"]["instances_inspected"] == 2
+    assert records["ct"]["temporal_summary"][
+        "longitudinal_temporal_information_modified_values"
+    ] == ["MODIFIED"]
+
+
+def test_synthetic_only_source_records_do_not_read_ct_headers(tmp_path, monkeypatch):
+    from lib.io import PatientDataStorer
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("synthetic-only CTs do not trigger extra header reads")
+    monkeypatch.setattr("lib.data.respiratory.pydicom.dcmread", forbidden)
+    ct_scan = SimpleNamespace(
+        header={}, path_directory=tmp_path, source_root=tmp_path,
+        dataset="collection", series_summary={}, _used_dicom_paths=[tmp_path / "slice.dcm"],
+    )
+    storer = PatientDataStorer.__new__(PatientDataStorer)
+    records = storer._build_source_records(
+        ct_scan, {}, SimpleNamespace(source_metadata=None), SimpleNamespace(source_metadata=None),
+    )
+    assert "respiratory_audit" not in records["ct"]
 
 
 def test_ct_provenance_uses_pixel_reads_without_changing_z_order(tmp_path, monkeypatch):
@@ -213,6 +341,7 @@ def test_ct_provenance_uses_pixel_reads_without_changing_z_order(tmp_path, monke
     calls = []
     def read(path):
         calls.append(path)
+        datasets[path].filename = str(path)
         return datasets[path]
     monkeypatch.setattr("lib.dicom.pydicom.dcmread", read)
     ct = CTScanDirectory.__new__(CTScanDirectory)
@@ -225,6 +354,7 @@ def test_ct_provenance_uses_pixel_reads_without_changing_z_order(tmp_path, monke
     assert ct.series_summary["instance_count_used"] == 2
     assert ct.series_summary["instance_count_discarded"] == 1
     assert ct.series_summary["assembly_rule"] == "image_position_patient_z_descending"
+    assert ct._used_dicom_paths == [paths[1], paths[0]]
     assert not hasattr(ct, "source_instances")
 
 
@@ -334,6 +464,8 @@ def test_hdf5_keeps_ct_and_clinical_view_sources_and_dates(tmp_path, monkeypatch
         assert metadata["ct"]["series_instance_uid"] == "ct-series"
         assert metadata["ct"]["temporal_scope"] == "series_assumed_from_representative_header"
         assert metadata["ct"]["series_summary"]["instance_count_used"] == 2
+        assert metadata["ct"]["respiratory_audit"]["comparisons"]["frontal"]["status"] == "indeterminate"
+        assert "temporal_summary" in metadata["ct"]
         assert "used_instances" not in metadata["ct"]
         assert "discarded_instances" not in metadata["ct"]
         assert metadata["frontal"]["metadata"]["AcquisitionDate"] == "multi-frontal-date"
@@ -354,6 +486,7 @@ def test_hdf5_keeps_ct_and_clinical_view_sources_and_dates(tmp_path, monkeypatch
     ct_row = csv_rows[str(ct_path)]
     assert ct_row["role"] == "ct_series"
     assert ct_row["instance_count_used"] == "2"
+    assert json.loads(ct_row["source_metadata"])["respiratory_audit"]
     assert str(ct_path / "slice.dcm") not in csv_rows
 
 

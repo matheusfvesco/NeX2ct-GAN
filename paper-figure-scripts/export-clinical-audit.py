@@ -118,6 +118,10 @@ def export_clinical_audit(
                 selected.get("ct"), selected.get(role), item.get("comparability_evidence")
             ) for role in ("frontal", "lateral")
         }
+        intervals["lateral_minus_frontal"] = observed_interval(
+            selected.get("frontal"), selected.get("lateral"),
+            item.get("comparability_evidence"), sign="lateral_minus_frontal",
+        )
         intervention = intervention_by_id[item["patient_id"]]
         selected_timestamps = [selected.get(role) for role in ("ct", "frontal", "lateral")]
         respiratory = item.get("respiratory_evidence", {})
@@ -150,7 +154,7 @@ def export_clinical_audit(
             "evaluability": {
                 "ct_frontal_interval": intervals["frontal_minus_ct"]["status"] == "available",
                 "ct_lateral_interval": intervals["lateral_minus_ct"]["status"] == "available",
-                "frontal_lateral_interval": False,
+                "frontal_lateral_interval": intervals["lateral_minus_frontal"]["status"] == "available",
                 "complete_three_image_pair": bool(selected.get("ct") and selected.get("frontal") and selected.get("lateral")),
                 "all_selected_timestamps_available": bool(
                     all(candidate and candidate.get("acquisition_datetime") is not None
@@ -253,27 +257,40 @@ def _export_processing_run(report, output_dir):
             f"{role}_minus_ct": observed_interval(sample.get("ct"), sample.get(role), evidence)
             for role in ("frontal", "lateral")
         }
+        row["intervals"]["lateral_minus_frontal"] = observed_interval(
+            sample.get("frontal"), sample.get("lateral"),
+            evidence, sign="lateral_minus_frontal",
+        )
+        row["respiratory_comparisons"] = (sample.get("ct") or {}).get("respiratory_audit", {}).get("comparisons", {})
         rows.append(row)
     summary = {"denominator": len(rows), "analysis_stage": "processing_observations_not_final_d14",
                "temporal_intervals": {},
                "temporal_conclusion": {"status": "inconclusive",
                                        "reason": "No scientific defensibility criterion supplied"}}
-    for name in ("frontal_minus_ct", "lateral_minus_ct"):
+    for name in ("frontal_minus_ct", "lateral_minus_ct", "lateral_minus_frontal"):
         available = [row["intervals"][name] for row in rows
                      if row["intervals"][name]["status"] == "available"]
         distributions = {}
         for interval in available:
             key = f"{interval['unit']}|{interval['precision']}"
+            if interval["kind"] == "nominal_local_time":
+                key = f"nominal_local_time|{key}"
             distributions.setdefault(key, []).append(interval["value"])
         summary["temporal_intervals"][name] = {
             "usable_count": len(available), "unusable_count": len(rows) - len(available),
             "denominator": len(rows), "usable_proportion": len(available) / len(rows) if rows else None,
             "distribution_by_unit_and_precision": distributions,
         }
-    both = sum(all(value["status"] == "available" for value in row["intervals"].values()) for row in rows)
+    both = sum(all(row["intervals"][name]["status"] == "available"
+                   for name in ("frontal_minus_ct", "lateral_minus_ct")) for row in rows)
     summary["temporal_intervals"]["both_views"] = {
         "usable_count": both, "unusable_count": len(rows) - both, "denominator": len(rows),
         "usable_proportion": both / len(rows) if rows else None,
+    }
+    all_three = sum(all(value["status"] == "available" for value in row["intervals"].values()) for row in rows)
+    summary["temporal_intervals"]["all_three_pairs"] = {
+        "usable_count": all_three, "unusable_count": len(rows) - all_three,
+        "denominator": len(rows), "usable_proportion": all_three / len(rows) if rows else None,
     }
     write_json(output_dir / "clinical_pairs.json", rows)
     write_json(output_dir / "clinical_summary.json", summary)

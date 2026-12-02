@@ -296,12 +296,16 @@ def test_native_run_export_uses_only_consolidated_json(tmp_path, monkeypatch):
     run = {"schema_version": 1, "run_id": "test-run", "files": [], "series": [],
            "patients": [], "samples": [{"sample_id": "collection::patient", "ct": ct,
                                          "frontal": {"metadata": {"AcquisitionDate": "20240103"}},
-                                         "lateral": None}]}
+                                         "lateral": {"metadata": {"AcquisitionDate": "20240105"}},
+                                         "comparability_evidence": {"source": "fixture", "calendar_comparable": True}}]}
     path = tmp_path / "run.json"
     path.write_text(json.dumps(run, default=lambda value: value.isoformat()), encoding="utf-8")
     monkeypatch.setattr(h5py, "File", Mock(side_effect=AssertionError("no HDF5 reads allowed")))
     rows = exporter.export_clinical_audit(path, path, path, tmp_path / "export")
-    assert rows[0]["intervals"]["frontal_minus_ct"]["status"] == "unavailable"
+    assert rows[0]["intervals"]["frontal_minus_ct"]["value"] == 2
+    assert rows[0]["intervals"]["lateral_minus_frontal"]["value"] == 2
+    assert rows[0]["intervals"]["lateral_minus_frontal"]["sign_convention"] == "lateral_minus_frontal"
+    assert rows[0]["respiratory_comparisons"] == {}
     assert (tmp_path / "export" / "exams.csv").exists()
     summary = json.loads((tmp_path / "export" / "clinical_summary.json").read_text())
     assert summary["denominator"] == 1

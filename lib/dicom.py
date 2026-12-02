@@ -903,6 +903,7 @@ class CTScanDirectory(BaseDicomDir):
         self.series_summary = self._record_series_summary(
             loaded_count, len(dicoms), use_z_ordering, reverse_order
         )
+        self._used_dicom_paths = [Path(dicom.filename) for dicom in dicoms if getattr(dicom, "filename", None)]
         arrays = [dicom.pixel_array for dicom in dicoms]
 
         array = np.stack(arrays, axis=-1)

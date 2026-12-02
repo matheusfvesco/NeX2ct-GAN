@@ -538,6 +538,8 @@ class PatientDataStorer:
                 root = getattr(image, "source_root", None)
                 record.update(self._source_reference(record["path"], root))
             records[role] = record
+        from lib.data.respiratory import audit_source_records
+        audit_source_records(ct_scan, ct_record, records)
         return records
 
     @staticmethod

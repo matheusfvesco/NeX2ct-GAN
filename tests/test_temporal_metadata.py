@@ -4,7 +4,7 @@ from datetime import date, datetime, timezone
 
 import pytest
 
-from lib.data.temporal import parse_acquisition_time
+from lib.data.temporal import observed_interval, parse_acquisition_time, summarize_ct_acquisition
 from lib.data.selection import select_exams, selected_intervals
 
 
@@ -77,3 +77,45 @@ def test_missing_acquisition_never_uses_study_date_as_acquisition():
     assert record["status"] == "missing"
     assert record["parsed"] is None
     assert record["alternatives"]["StudyDate"] == "20240101"
+
+
+def test_local_wall_time_difference_is_preserved_without_claiming_absolute_time():
+    ct = {"temporal_scope": "series", "temporal": parse_acquisition_time({
+        "AcquisitionDateTime": "20240101120000",
+    })}
+    rx = {"temporal": parse_acquisition_time({"AcquisitionDateTime": "20240101123000"})}
+    result = observed_interval(ct, rx, {"source": "documented local clock", "local_time_comparable": True})
+    assert result["status"] == "available"
+    assert result["kind"] == "nominal_local_time"
+    assert result["value"] == 1800
+    assert observed_interval(ct, rx)["kind"] == "nominal_local_time"
+    assert observed_interval({**ct, "temporal_summary": {"first_observed": None}}, rx)["reason"] == (
+        "used_ct_acquisition_reference_unavailable"
+    )
+    assert observed_interval(ct, rx, {"source": "unknown", "local_time_comparable": False})["status"] == "unavailable"
+
+
+def test_ct_temporal_summary_reports_observed_endpoints_not_confirmed_bounds():
+    early = parse_acquisition_time({"AcquisitionDateTime": "20240101120000"})
+    late = parse_acquisition_time({"AcquisitionDateTime": "20240101121500"})
+    summary = summarize_ct_acquisition([late, early], 3)
+    assert summary["first_observed"]["parsed"] == early["parsed"]
+    assert summary["last_observed"]["parsed"] == late["parsed"]
+    assert summary["instances_without_usable_time"] == 1
+    assert summary["acquisition_start_confirmed"] is False
+    assert summary["acquisition_end_confirmed"] is False
+
+
+def test_frame_acquisition_datetime_is_observed_with_frame_origin():
+    from lib.data.temporal import frame_acquisition_observations
+
+    observations = frame_acquisition_observations({
+        "PerFrameFunctionalGroupsSequence": [
+            {"FrameContentSequence": [{"FrameAcquisitionDateTime": "20240101120000"}]},
+            {"FrameAcquisitionDateTime": "20240101120500"},
+        ],
+    })
+    assert [row["source"] for row in observations] == [
+        "FrameAcquisitionDateTime", "FrameAcquisitionDateTime",
+    ]
+    assert [row["frame_index"] for row in observations] == [0, 1]

@@ -72,13 +72,20 @@ To preprocess the dataset, run
 python preprocess.py
 ```
 
-This should create multiple h5 files located at `output/preprocess/GAN-dataset-complete`, following the structure `patient_id / ct_xray_data.h5`.
+This processes the complete dataset and creates HDF5 files under `output/preprocess/GAN-dataset-complete-clipped-shifted/`, following the structure `patient_id/ct_xray_data.h5`. Run-level audit files are written to `output/preprocess/audit/`; `raw_data_summary.csv` and `filtered_data_summary.csv` are written to `output/preprocess/`.
+
+To run a deterministic diagnostic subset instead, use:
+```bash
+python preprocess.py --subset 5
+```
+
+`X` is the maximum number of patients selected per source collection (default: 3 when `--subset` is given without a number), not the total number of patients. Each run creates a new timestamped directory under `output/preprocess/subset/`, containing `GAN-dataset/`, `audit/`, `logs/`, and the two summary CSV files. Subset selection uses seed 42; rerunning with the same inputs and `X` selects the same patients, but writes to a new run directory.
 
 #### 1.2. Dataset patching
 
 To create the real data only version of the dataset, run
 ```bash
-python paper-figure-scripts/patch_dataset.py output/preprocess/GAN-dataset-complete output/preprocess/GAN-dataset-complete-real
+python paper-figure-scripts/patch_dataset.py output/preprocess/GAN-dataset-complete-clipped-shifted output/preprocess/GAN-dataset-complete-real
 ```
 
 This should create a new version of the dataset located at `output/preprocess/GAN-dataset-complete-real`.
