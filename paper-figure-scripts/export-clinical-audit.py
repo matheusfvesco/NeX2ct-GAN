@@ -173,16 +173,7 @@ def export_clinical_audit(
     (output_dir / "clinical_pairs.json").write_text(
         json.dumps(rows, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8"
     )
-    fields = (
-        "patient_id", "memberships", "selection_status", "selection_policy", "fallback_reason",
-        "ct", "frontal", "lateral", "intervals", "respiratory_evidence", "annotation_conflict", "audit_patient",
-        "processing_events", "intervention", "hdf5_metadata", "hdf5_provenance", "hdf5_status", "evaluability",
-    )
-    with (output_dir / "clinical_pairs.csv").open("w", encoding="utf-8", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=fields)
-        writer.writeheader()
-        for row in rows:
-            writer.writerow({key: json.dumps(value, ensure_ascii=False, sort_keys=True) if isinstance(value, (dict, list)) else value for key, value in row.items()})
+    _write_clinical_pairs_csv(rows, output_dir)
 
     summary = {
         "schema_version": 1,
@@ -245,9 +236,35 @@ def export_clinical_audit(
     return rows
 
 
+def _write_clinical_pairs_csv(rows, output_dir, *, cohort=None):
+    fields = (
+        "patient_id", "memberships", "selection_status", "selection_policy", "fallback_reason",
+        "ct", "frontal", "lateral", "intervals", "respiratory_evidence", "annotation_conflict",
+        "audit_patient", "processing_events", "intervention", "hdf5_metadata", "hdf5_provenance",
+        "hdf5_status", "evaluability",
+    )
+    with (output_dir / "clinical_pairs.csv").open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields)
+        writer.writeheader()
+        for row in rows:
+            values = {key: row.get(key) for key in fields}
+            if cohort is not None:
+                values["memberships"] = cohort.memberships.get(row.get("patient_id"), ())
+                values["respiratory_evidence"] = row.get(
+                    "respiratory_evidence", (row.get("ct") or {}).get("respiratory_evidence"),
+                )
+            writer.writerow({
+                key: json.dumps(value, ensure_ascii=False, sort_keys=True)
+                if isinstance(value, (dict, list, tuple)) else value
+                for key, value in values.items()
+            })
+
+
 def _export_processing_run(report, output_dir):
     """Export the actual preprocessing contract without reopening DICOM or HDF5."""
     output_dir.mkdir(parents=True, exist_ok=True)
+    splits_dir = report.get("splits_dir") or (report.get("selection") or {}).get("splits_dir")
+    cohort = Cohort(splits_dir or Path(__file__).resolve().parents[1] / "splits")
     DicomAudit.write_csv(report, output_dir / "exams.csv", report.get("run_id"))
     rows = []
     for sample in report["samples"]:
@@ -292,8 +309,10 @@ def _export_processing_run(report, output_dir):
         "usable_count": all_three, "unusable_count": len(rows) - all_three,
         "denominator": len(rows), "usable_proportion": all_three / len(rows) if rows else None,
     }
+    cohort.verify_unchanged()
     write_json(output_dir / "clinical_pairs.json", rows)
     write_json(output_dir / "clinical_summary.json", summary)
+    _write_clinical_pairs_csv(rows, output_dir, cohort=cohort)
     return rows
 
 

@@ -160,6 +160,7 @@ OBSERVATION_FIELDS = (
     "FrameAcquisitionDateTime",
     "LongitudinalTemporalInformationModified",
     "StudyDate", "StudyTime", "SeriesDate", "SeriesTime", "ContentDate", "ContentTime",
+    "PatientSex", "PatientAge", "ViewPosition",
     "PatientPosition", "PatientOrientation", "TreatmentDate", "TreatmentTime",
     "ImagePositionPatient",
     "TreatmentMachineName", "RTPlanLabel", "RTPlanName",
@@ -183,6 +184,10 @@ def observe_dataset(dataset, path, *, ct_series=False):
             record["metadata"][field] = None
             record["field_status"][field] = "invalid"
             record["metadata_errors"].append({"field": field, "message": str(exc)})
+    portable, portable_errors = _portable_acquisition_evidence(dataset)
+    record["metadata"]["portable_acquisition_evidence"] = portable
+    record["field_status"]["portable_acquisition_evidence"] = "observed" if portable else "missing"
+    record["metadata_errors"].extend(portable_errors)
     for field, key in (("StudyInstanceUID", "study_instance_uid"),
                        ("SeriesInstanceUID", "series_instance_uid"),
                        ("SOPInstanceUID", "sop_instance_uid")):
@@ -200,6 +205,19 @@ def observe_dataset(dataset, path, *, ct_series=False):
         dataset = general_fields
     record["respiratory_evidence"] = extract_respiratory_evidence(dataset, path=str(path))
     return record
+
+
+def _portable_acquisition_evidence(dataset):
+    errors = []
+    for field in ("ProtocolName", "SeriesDescription"):
+        try:
+            value = dataset.get(field)
+        except Exception as exc:
+            errors.append({"field": field, "message": str(exc)})
+            continue
+        if value is not None and str(value).strip().upper() == "PORTABLE":
+            return {"source": field, "value": str(value)}, errors
+    return None, errors
 
 
 def observe_ct_series_header(dataset, series_path):
@@ -315,35 +333,84 @@ def temporal_observation(candidate):
     }
 
 
-def _calculate_interval(left, right, evidence, result):
-    if any(row["parsed"] is None or row["status"] in {"missing", "invalid", "conflict"}
-           or row["fallback_used"] for row in (left, right)):
-        return {**result, "reason": "timestamps_missing_invalid_or_conflicting"}
+def _calendar_date(observation):
+    """Return the valid calendar component from the selected acquisition source."""
+    parsed = observation.get("parsed")
+    if isinstance(parsed, datetime):
+        return parsed.date()
+    if type(parsed) is date:
+        return parsed
+    raw_fields = observation.get("raw_fields") or {}
+    for source in observation.get("sources", ()):
+        key = source["source"].split("+")[0]
+        raw = raw_fields.get(key) or ""
+        date_text = raw if key == "AcquisitionDate" else raw[:8]
+        if re.fullmatch(r"\d{8}", date_text):
+            parsed_date = _read_source(date_text, key, None)["parsed"]
+            if parsed_date is not None:
+                return parsed_date
+    return None
+
+
+def _calculate_datetime_interval(left, right, evidence, result):
     a, b = left["parsed"], right["parsed"]
-    if left["precision"] != right["precision"]:
-        return {**result, "reason": "incompatible_precision"}
-    if left["precision"] == "day":
-        if not evidence or not evidence.get("source") or evidence.get("calendar_comparable") is not True:
-            return {**result, "reason": "calendar_comparability_not_demonstrated"}
-        return {**result, "status": "available", "reason": None, "kind": "calendar_date",
-                "value": (a - b).days, "unit": "day", "precision": "day"}
+    precision_index = min(PRECISIONS.index(left["precision"]), PRECISIONS.index(right["precision"]))
+    precision = PRECISIONS[precision_index]
+    fields = {
+        "hour": ("minute", "second", "microsecond"),
+        "minute": ("second", "microsecond"),
+        "second": ("microsecond",),
+    }
+    truncate = {field: 0 for field in fields.get(precision, ())}
+    if precision == "microsecond":
+        digits = min(left.get("fractional_digits", 6), right.get("fractional_digits", 6))
+        scale = 10 ** (6 - digits)
+        truncate["microsecond"] = a.microsecond // scale * scale
+        a = a.replace(**truncate)
+        truncate["microsecond"] = b.microsecond // scale * scale
+        b = b.replace(**truncate)
+    else:
+        a = a.replace(**truncate)
+        b = b.replace(**truncate)
     if a.utcoffset() is None and b.utcoffset() is None:
         if (evidence or {}).get("local_time_comparable") is False:
             return {**result, "reason": "local_time_comparability_not_demonstrated"}
         return {**result, "status": "available", "reason": None, "kind": "nominal_local_time",
-                "value": (a - b).total_seconds(), "unit": "second", "precision": left["precision"],
+                "value": (a - b).total_seconds(), "unit": "second", "precision": precision,
                 "resolution_seconds": max(left["resolution_seconds"], right["resolution_seconds"])}
     if not evidence or not evidence.get("source") or evidence.get("instant_comparable") is not True or a.utcoffset() is None or b.utcoffset() is None:
         return {**result, "reason": "instant_comparability_not_demonstrated"}
     return {**result, "status": "available", "reason": None, "kind": "instant",
-            "value": (a - b).total_seconds(), "unit": "second", "precision": left["precision"],
+            "value": (a - b).total_seconds(), "unit": "second", "precision": precision,
             "resolution_seconds": max(left["resolution_seconds"], right["resolution_seconds"])}
 
 
+def _calculate_interval(left, right, evidence, result):
+    left_date, right_date = _calendar_date(left), _calendar_date(right)
+    if left_date is not None and right_date is not None:
+        calendar_days = (left_date - right_date).days
+        result.update(calendar_days_signed=calendar_days,
+                      calendar_days_absolute=abs(calendar_days))
+    if any(row["parsed"] is None or row["status"] in {"missing", "invalid", "conflict"}
+           or row["fallback_used"] for row in (left, right)):
+        return {**result, "reason": "timestamps_missing_invalid_or_conflicting"}
+    a, b = left["parsed"], right["parsed"]
+    if type(a) is date and type(b) is date:
+        if not evidence or not evidence.get("source") or evidence.get("calendar_comparable") is not True:
+            return {**result, "reason": "calendar_comparability_not_demonstrated"}
+        return {**result, "status": "available", "reason": None, "kind": "calendar_date",
+                "value": (a - b).days, "unit": "day", "precision": "day"}
+    if isinstance(a, datetime) and isinstance(b, datetime):
+        return _calculate_datetime_interval(left, right, evidence, result)
+    return {**result, "reason": "incompatible_precision"}
+
+
 def observed_interval(ct, radiograph, evidence=None, *, sign="rx_minus_ct"):
-    """Calculate a signed interval only with explicit, sourced comparability."""
+    """Report recorded calendar deltas and, separately, comparable clock deltas."""
     result = {"status": "unavailable", "value": None, "unit": None, "precision": None,
-              "sign_convention": sign,
+              "sign_convention": sign, "calendar_days_signed": None,
+              "calendar_days_absolute": None, "seconds_signed": None,
+              "seconds_absolute": None,
               "comparability_evidence": evidence}
     if not ct or not radiograph:
         return {**result, "reason": "selected_exam_missing"}
@@ -358,4 +425,8 @@ def observed_interval(ct, radiograph, evidence=None, *, sign="rx_minus_ct"):
     left = temporal_observation(radiograph)
     right = temporal_observation(ct)
     result.update(left_source=left["source"], right_source=right["source"])
-    return _calculate_interval(left, right, evidence, result)
+    interval = _calculate_interval(left, right, evidence, result)
+    if interval["unit"] == "second" and interval["status"] == "available":
+        interval["seconds_signed"] = interval["value"]
+        interval["seconds_absolute"] = abs(interval["value"])
+    return interval

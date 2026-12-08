@@ -140,8 +140,12 @@ def test_run_audit_exports_observed_metadata_and_selection_to_csv(tmp_path):
         "temporal": {"raw": "20240101120000", "source": "AcquisitionDateTime",
                       "precision": "second",
                       "status": "valid", "raw_fields": {"AcquisitionDateTime": "20240101120000"}},
-        "metadata": {"AcquisitionDateTime": "20240101120000"},
-        "field_status": {"AcquisitionDateTime": "observed"},
+        "metadata": {"AcquisitionDateTime": "20240101120000", "PatientSex": "F",
+                     "PatientAge": "000Y", "ViewPosition": "AP",
+                     "portable_acquisition_evidence": {"source": "ProtocolName", "value": "PORTABLE"}},
+        "field_status": {"AcquisitionDateTime": "observed", "PatientSex": "observed",
+                          "PatientAge": "observed", "ViewPosition": "observed",
+                          "portable_acquisition_evidence": "observed"},
     }
     audit.add_patient(patient_id="patient", selection_status="selected")
     audit.add_series(patient_id="patient", path="/raw/patient/ct", file_paths=[source["path"]],
@@ -169,6 +173,12 @@ def test_run_audit_exports_observed_metadata_and_selection_to_csv(tmp_path):
     assert "20240101120000" in selected["source_metadata"]
     assert selected["AcquisitionDateTime"] == "20240101120000"
     assert selected["StudyInstanceUID"] == "study-1"
+    assert selected["PatientSex"] == "F"
+    assert selected["PatientAge"] == "000Y"
+    assert selected["ViewPosition"] == "AP"
+    assert json.loads(selected["portable_acquisition_evidence"]) == {
+        "source": "ProtocolName", "value": "PORTABLE",
+    }
     assert (tmp_path / "run.json").is_file()
     assert (tmp_path / "exams.json").is_file()
     report = json.loads((tmp_path / "run.json").read_text(encoding="utf-8"))

@@ -271,6 +271,7 @@ def test_source_record_audits_used_ct_headers_and_reuses_representative(tmp_path
         StartingRespiratoryPhase="INSPIRATION", AcquisitionDateTime="20240101120000",
         StudyInstanceUID="study", SeriesInstanceUID="series",
         LongitudinalTemporalInformationModified="MODIFIED",
+        PatientSex="M", PatientAge="000Y", ViewPosition="AP", ProtocolName="PORTABLE",
     )
     representative.filename = str(paths[0])
     second = Header(
@@ -380,7 +381,8 @@ def test_hdf5_keeps_ct_and_clinical_view_sources_and_dates(tmp_path, monkeypatch
     ct_path.mkdir(parents=True)
     frontal_path = root / "patient" / "frontal.dcm"
     lateral_path = root / "patient" / "lateral.dcm"
-    header = {"PatientAge": "050Y", "AcquisitionDate": "20240101",
+    header = {"PatientSex": "M", "PatientAge": "050Y", "ViewPosition": "AP",
+              "ProtocolName": "PORTABLE", "AcquisitionDate": "20240101",
               "StudyInstanceUID": "ct-study", "SeriesInstanceUID": "ct-series",
               "SliceThickness": "1"}
     ct = SimpleNamespace(
@@ -464,6 +466,12 @@ def test_hdf5_keeps_ct_and_clinical_view_sources_and_dates(tmp_path, monkeypatch
         assert metadata["ct"]["series_instance_uid"] == "ct-series"
         assert metadata["ct"]["temporal_scope"] == "series_assumed_from_representative_header"
         assert metadata["ct"]["series_summary"]["instance_count_used"] == 2
+        assert metadata["ct"]["metadata"]["PatientSex"] == "M"
+        assert metadata["ct"]["metadata"]["PatientAge"] == "050Y"
+        assert metadata["ct"]["metadata"]["ViewPosition"] == "AP"
+        assert metadata["ct"]["metadata"]["portable_acquisition_evidence"] == {
+            "source": "ProtocolName", "value": "PORTABLE",
+        }
         assert metadata["ct"]["respiratory_audit"]["comparisons"]["frontal"]["status"] == "indeterminate"
         assert "temporal_summary" in metadata["ct"]
         assert "used_instances" not in metadata["ct"]
@@ -486,6 +494,12 @@ def test_hdf5_keeps_ct_and_clinical_view_sources_and_dates(tmp_path, monkeypatch
     ct_row = csv_rows[str(ct_path)]
     assert ct_row["role"] == "ct_series"
     assert ct_row["instance_count_used"] == "2"
+    assert ct_row["PatientSex"] == "M"
+    assert ct_row["PatientAge"] == "050Y"
+    assert ct_row["ViewPosition"] == "AP"
+    assert json.loads(ct_row["portable_acquisition_evidence"]) == {
+        "source": "ProtocolName", "value": "PORTABLE",
+    }
     assert json.loads(ct_row["source_metadata"])["respiratory_audit"]
     assert str(ct_path / "slice.dcm") not in csv_rows
 

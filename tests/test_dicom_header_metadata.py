@@ -35,3 +35,19 @@ def test_full_dataset_access_still_reads_pixels_after_cache_is_cleared(tmp_path,
     monkeypatch.setattr("lib.dicom.pydicom.dcmread", reader)
     assert dicom_file._get_dicom() is complete
     reader.assert_called_once_with(dicom_file.dicom_path)
+
+
+def test_portable_acquisition_requires_explicit_header_evidence():
+    from lib.data.temporal import observe_dataset
+
+    portable = observe_dataset({"ProtocolName": " portable "}, "portable.dcm")
+    ambiguous = observe_dataset({"SeriesDescription": "portable chest radiograph"}, "unknown.dcm")
+    absent = observe_dataset({}, "absent.dcm")
+
+    assert portable["metadata"]["portable_acquisition_evidence"] == {
+        "source": "ProtocolName", "value": " portable ",
+    }
+    assert ambiguous["metadata"]["portable_acquisition_evidence"] is None
+    assert absent["metadata"]["portable_acquisition_evidence"] is None
+    assert "ProtocolName" not in portable["metadata"]
+    assert "SeriesDescription" not in ambiguous["metadata"]

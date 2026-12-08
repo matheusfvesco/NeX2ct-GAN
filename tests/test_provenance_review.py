@@ -310,3 +310,79 @@ def test_native_run_export_uses_only_consolidated_json(tmp_path, monkeypatch):
     summary = json.loads((tmp_path / "export" / "clinical_summary.json").read_text())
     assert summary["denominator"] == 1
     assert summary["temporal_conclusion"]["status"] == "inconclusive"
+
+
+def test_run_cli_exports_pairs_with_deltas_metadata_and_all_existing_memberships(tmp_path, monkeypatch):
+    import csv
+    import h5py
+    from lib.data.cohort import SPLIT_FILES
+    from lib.data.temporal import parse_acquisition_time
+
+    script = Path(__file__).resolve().parents[1] / "paper-figure-scripts/export-clinical-audit.py"
+    spec = importlib.util.spec_from_file_location("run_exporter", script)
+    exporter = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(exporter)
+    monkeypatch.chdir(tmp_path)
+    splits = tmp_path / "splits"
+    splits.mkdir()
+    for name in SPLIT_FILES:
+        (splits / name).write_text("", encoding="utf-8")
+    (splits / "real_test.txt").write_text("patient-1\n", encoding="utf-8")
+    (splits / "synthetic_test.txt").write_text("patient-1\n", encoding="utf-8")
+
+    ct = {"temporal_scope": "series_assumed_from_representative_header",
+          "temporal": parse_acquisition_time({"AcquisitionDateTime": "20240101102159"}),
+          "metadata": {"PatientSex": "F", "PatientAge": "000Y", "ViewPosition": "AP",
+                       "portable_acquisition_evidence": {"source": "ProtocolName", "value": "PORTABLE"}}}
+    frontal = {"temporal": parse_acquisition_time({"AcquisitionDateTime": "202401011020"}),
+               "metadata": {"PatientSex": "F", "PatientAge": None, "ViewPosition": "AP"}}
+    lateral = {"temporal": parse_acquisition_time({"AcquisitionDateTime": "20240101102300"}),
+               "metadata": {}}
+    old_ct = {"temporal_scope": "series_assumed_from_representative_header",
+              "temporal": parse_acquisition_time({"AcquisitionDate": "20240101"})}
+    old_frontal = {"metadata": {"AcquisitionDate": "20240102"}}
+    run = {
+        "schema_version": 1, "run_id": "test-run", "files": [], "series": [],
+        "selection": {"splits_dir": str(splits)},
+        "patients": [{"patient_id": "patient-1"}, {"patient_id": "patient-old"}],
+        "samples": [
+            {"sample_id": "collection::patient-1", "patient_id": "patient-1", "collection": "collection",
+             "ct": ct, "frontal": frontal, "lateral": lateral,
+             "comparability_evidence": {"source": "fixture", "local_time_comparable": True}},
+            {"sample_id": "collection::patient-old", "patient_id": "patient-old", "collection": "collection",
+             "ct": old_ct, "frontal": old_frontal, "lateral": None},
+        ],
+    }
+    path = tmp_path / "run.json"
+    path.write_text(json.dumps(run, default=lambda value: value.isoformat()), encoding="utf-8")
+    monkeypatch.setattr(h5py, "File", Mock(side_effect=AssertionError("--run export must not read HDF5")))
+    output = tmp_path / "export"
+
+    monkeypatch.chdir(output.parent.parent)
+    assert exporter.main(["--run", str(path), "--output-dir", str(output)]) == 0
+
+    with (output / "clinical_pairs.csv").open(newline="", encoding="utf-8") as stream:
+        rows = list(csv.DictReader(stream))
+    current, old = rows
+    assert tuple(current) == (
+        "patient_id", "memberships", "selection_status", "selection_policy", "fallback_reason",
+        "ct", "frontal", "lateral", "intervals", "respiratory_evidence", "annotation_conflict",
+        "audit_patient", "processing_events", "intervention", "hdf5_metadata", "hdf5_provenance",
+        "hdf5_status", "evaluability",
+    )
+    assert json.loads(current["memberships"]) == ["real_test.txt", "synthetic_test.txt"]
+    assert json.loads(current["ct"])["metadata"]["PatientAge"] == "000Y"
+    assert json.loads(current["ct"])["metadata"]["portable_acquisition_evidence"] == {
+        "source": "ProtocolName", "value": "PORTABLE",
+    }
+    intervals = json.loads(current["intervals"])
+    assert intervals["frontal_minus_ct"]["calendar_days_signed"] == 0
+    assert intervals["frontal_minus_ct"]["seconds_signed"] == -60
+    assert intervals["frontal_minus_ct"]["seconds_absolute"] == 60
+    assert intervals["frontal_minus_ct"]["kind"] == "nominal_local_time"
+    assert json.loads(old["memberships"]) == []
+    assert "PatientAge" not in json.loads(old["ct"]).get("metadata", {})
+    assert json.loads(old["intervals"])["frontal_minus_ct"]["calendar_days_signed"] == 1
+    assert (output / "exams.csv").is_file()
+    assert (output / "clinical_pairs.json").is_file()
+    assert (output / "clinical_summary.json").is_file()

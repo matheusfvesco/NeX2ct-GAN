@@ -95,6 +95,139 @@ def test_local_wall_time_difference_is_preserved_without_claiming_absolute_time(
     assert observed_interval(ct, rx, {"source": "unknown", "local_time_comparable": False})["status"] == "unavailable"
 
 
+def test_calendar_day_deltas_are_reported_for_all_pairs_without_comparability_evidence():
+    ct = {"temporal_scope": "series", "temporal": parse_acquisition_time({"AcquisitionDate": "20240510"})}
+    frontal = {"temporal": parse_acquisition_time({"AcquisitionDate": "20240508"})}
+    lateral = {"temporal": parse_acquisition_time({"AcquisitionDate": "20240511"})}
+
+    frontal_minus_ct = observed_interval(ct, frontal)
+    lateral_minus_ct = observed_interval(ct, lateral)
+    lateral_minus_frontal = observed_interval(
+        frontal, lateral, sign="lateral_minus_frontal",
+    )
+
+    assert [row["calendar_days_signed"] for row in (
+        frontal_minus_ct, lateral_minus_ct, lateral_minus_frontal,
+    )] == [-2, 1, 3]
+    assert [row["calendar_days_absolute"] for row in (
+        frontal_minus_ct, lateral_minus_ct, lateral_minus_frontal,
+    )] == [2, 1, 3]
+    assert all(row["seconds_signed"] is None for row in (
+        frontal_minus_ct, lateral_minus_ct, lateral_minus_frontal,
+    ))
+
+
+@pytest.mark.parametrize("candidate", [
+    {},
+    {"temporal": parse_acquisition_time({"AcquisitionDate": "20240230"})},
+    {"temporal": parse_acquisition_time({"AcquisitionDate": "2024"})},
+])
+def test_calendar_day_deltas_are_null_when_a_full_valid_date_is_unavailable(candidate):
+    ct = {"temporal_scope": "series", "temporal": parse_acquisition_time({"AcquisitionDate": "20240101"})}
+
+    result = observed_interval(ct, candidate)
+
+    assert result["calendar_days_signed"] is None
+    assert result["calendar_days_absolute"] is None
+
+
+@pytest.mark.parametrize("extra_fields", [
+    {}, {"AcquisitionDateTime": "20240230120000"},
+])
+def test_calendar_days_survive_invalid_time_and_timezone_while_seconds_do_not(extra_fields):
+    ct = {"temporal_scope": "series", "temporal": parse_acquisition_time({
+        "AcquisitionDate": "20240101", "AcquisitionTime": "1260", **extra_fields,
+    })}
+    rx = {"temporal": parse_acquisition_time({
+        "AcquisitionDateTime": "20240103120000+0200",
+    })}
+
+    result = observed_interval(ct, rx)
+
+    assert result["calendar_days_signed"] == 2
+    assert result["calendar_days_absolute"] == 2
+    assert result["seconds_signed"] is None
+    assert result["seconds_absolute"] is None
+
+
+def test_existing_temporal_result_fields_remain_available_with_calendar_deltas():
+    ct = {"temporal_scope": "series", "temporal": parse_acquisition_time({"AcquisitionDate": "20240101"})}
+    rx = {"temporal": parse_acquisition_time({"AcquisitionDate": "20240103"})}
+
+    result = observed_interval(ct, rx, {"source": "fixture", "calendar_comparable": True})
+
+    assert result["value"] == 2
+    assert result["unit"] == "day"
+    assert result["precision"] == "day"
+    assert result["kind"] == "calendar_date"
+
+
+@pytest.mark.parametrize(("ct_raw", "rx_raw", "expected"), [
+    ("20240101102159", "202401011020", -60),
+    ("202401011020", "20240101102159", 60),
+    ("2024010110", "20240101105959", 0),
+    ("20240101120000.126", "20240101120000.13", 0.01),
+])
+def test_comparable_times_with_mixed_precision_are_truncated_to_common_precision(ct_raw, rx_raw, expected):
+    ct = {"temporal_scope": "series", "temporal": parse_acquisition_time({"AcquisitionDateTime": ct_raw})}
+    rx = {"temporal": parse_acquisition_time({"AcquisitionDateTime": rx_raw})}
+
+    result = observed_interval(ct, rx, {"source": "fixture", "local_time_comparable": True})
+
+    assert result["seconds_signed"] == expected
+    assert result["seconds_absolute"] == abs(expected)
+    assert result["value"] == expected
+    assert result["kind"] == "nominal_local_time"
+
+
+def test_comparable_offsets_are_subtracted_after_common_precision_truncation():
+    ct = {"temporal_scope": "series", "temporal": parse_acquisition_time({
+        "AcquisitionDateTime": "20240101102000+0200",
+    })}
+    rx = {"temporal": parse_acquisition_time({
+        "AcquisitionDateTime": "2024010110+0100",
+    })}
+
+    result = observed_interval(ct, rx, {"source": "fixture", "instant_comparable": True})
+
+    assert result["seconds_signed"] == 3600
+    assert result["seconds_absolute"] == 3600
+    assert result["calendar_days_signed"] == 0
+
+
+def test_incompatible_naive_and_aware_times_leave_calendar_deltas_available():
+    ct = {"temporal_scope": "series", "temporal": parse_acquisition_time({
+        "AcquisitionDateTime": "20240101102000",
+    })}
+    rx = {"temporal": parse_acquisition_time({
+        "AcquisitionDateTime": "20240101102100+0100",
+    })}
+
+    result = observed_interval(ct, rx, {"source": "fixture", "instant_comparable": True})
+
+    assert result["calendar_days_signed"] == 0
+    assert result["calendar_days_absolute"] == 0
+    assert result["seconds_signed"] is None
+    assert result["seconds_absolute"] is None
+
+
+def test_original_patient_metadata_is_observed_without_using_age_fallback():
+    from lib.data.temporal import observe_dataset
+
+    recorded = observe_dataset({
+        "PatientSex": "F", "PatientAge": "000Y", "ViewPosition": "AP",
+    }, "image.dcm")
+    missing = observe_dataset({}, "missing.dcm")
+
+    assert {key: recorded["metadata"][key] for key in (
+        "PatientSex", "PatientAge", "ViewPosition",
+    )} == {"PatientSex": "F", "PatientAge": "000Y", "ViewPosition": "AP"}
+    assert {key: missing["metadata"][key] for key in (
+        "PatientSex", "PatientAge", "ViewPosition",
+    )} == {"PatientSex": None, "PatientAge": None, "ViewPosition": None}
+    assert missing["field_status"]["PatientAge"] == "missing"
+
+
 def test_ct_temporal_summary_reports_observed_endpoints_not_confirmed_bounds():
     early = parse_acquisition_time({"AcquisitionDateTime": "20240101120000"})
     late = parse_acquisition_time({"AcquisitionDateTime": "20240101121500"})
