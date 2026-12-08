@@ -24,6 +24,241 @@ from lib.process.drr import DRRGenerator
 from lib.utils.dicom import XRayJsonClassifier
 
 
+def _axis_transform(source_directions, target_directions):
+    source = np.asarray(source_directions, dtype=float)
+    target = np.asarray(target_directions, dtype=float)
+    if source.ndim != 2 or target.ndim != 2 or source.shape != target.shape:
+        return None
+    if source.shape[0] != 3 or not np.all(np.isfinite(source)) or not np.all(np.isfinite(target)):
+        return None
+    source_norms = np.linalg.norm(source, axis=0)
+    target_norms = np.linalg.norm(target, axis=0)
+    if np.any(source_norms == 0) or np.any(target_norms == 0):
+        return None
+    source = source / source_norms
+    target = target / target_norms
+    alignment = source.T @ target
+    permutation = []
+    flips = []
+    for target_axis in range(target.shape[1]):
+        candidates = np.flatnonzero(np.isclose(np.abs(alignment[:, target_axis]), 1, rtol=0, atol=1e-6))
+        if len(candidates) != 1:
+            return None
+        source_axis = int(candidates[0])
+        if source_axis in permutation:
+            return None
+        permutation.append(source_axis)
+        flips.append(bool(alignment[source_axis, target_axis] < 0))
+    return tuple(permutation), tuple(flips)
+
+
+def _reorient_array(array, transform):
+    permutation, flips = transform
+    result = np.transpose(array, axes=permutation)
+    axes = tuple(index for index, flip in enumerate(flips) if flip)
+    return np.flip(result, axis=axes) if axes else result
+
+
+def _geometry_values(value, length):
+    try:
+        values = np.asarray(value, dtype=float)
+        if values.shape != (length,) or not np.all(np.isfinite(values)):
+            return None
+        return values.tolist()
+    except (TypeError, ValueError):
+        return None
+
+
+_DICOM_DIRECTIONS_LPS = {
+    "L": (1.0, 0.0, 0.0),
+    "R": (-1.0, 0.0, 0.0),
+    "P": (0.0, 1.0, 0.0),
+    "A": (0.0, -1.0, 0.0),
+    "H": (0.0, 0.0, 1.0),
+    "F": (0.0, 0.0, -1.0),
+}
+
+
+def _patient_orientation_transform(value, target):
+    try:
+        values = value.split("\\") if isinstance(value, str) else list(value)
+    except TypeError:
+        return None
+    if len(values) != 2 or any(str(item).upper() not in _DICOM_DIRECTIONS_LPS for item in values):
+        return None
+    directions = np.asarray(
+        [_DICOM_DIRECTIONS_LPS[str(values[1]).upper()],
+         _DICOM_DIRECTIONS_LPS[str(values[0]).upper()]], dtype=float
+    ).T
+    return _axis_transform(directions, target)
+
+
+def _image_orientation_transform(value, target):
+    try:
+        values = np.asarray(value, dtype=float)
+    except (TypeError, ValueError):
+        return None
+    if values.shape != (6,) or not np.all(np.isfinite(values)):
+        return None
+    directions = np.stack((values[3:], values[:3]), axis=1)
+    if not np.allclose(np.linalg.norm(directions, axis=0), 1, atol=1e-3):
+        return None
+    if not np.isclose(np.dot(directions[:, 0], directions[:, 1]), 0, atol=1e-3):
+        return None
+    return _axis_transform(directions, target)
+
+
+def _xray_orientation_transform(patient_orientation, image_orientation, view_type, view_position=None):
+    position = str(view_position or "").strip().upper()
+    position_view = {"AP": "frontal", "PA": "frontal", "LL": "lateral", "RL": "lateral", "LAT": "lateral"}.get(position)
+    if position and (not position_view or view_type not in (None, position_view)):
+        return None
+    view_type = view_type or position_view
+    if view_type not in {"frontal", "lateral"}:
+        return None
+    target = np.array(
+        [[0.0, float(view_type == "frontal")],
+         [0.0, float(view_type == "lateral")],
+         [-1.0, 0.0]]
+    )
+    transforms = []
+    if patient_orientation is not None:
+        transforms.append(_patient_orientation_transform(patient_orientation, target))
+    if image_orientation is not None:
+        transforms.append(_image_orientation_transform(image_orientation, target))
+    if not transforms or any(item is None for item in transforms):
+        return None
+    return transforms[0] if all(item == transforms[0] for item in transforms) else None
+
+
+def _ct_orientation_transform(geometry, affine):
+    if _ct_geometry_missing(geometry) or _ct_geometry_invalid(geometry):
+        return None
+    affine = affine() if callable(affine) else affine
+    directions_lps = affine[:3, :3].copy()
+    directions_lps[:2] *= -1
+    return _axis_transform(directions_lps, _CANONICAL_CT_DIRECTIONS_LPS)
+
+
+def _xray_orientation_audit(dicom, view_type, transform):
+    if transform is None:
+        if dicom.get("PatientOrientation") is None and dicom.get("ImageOrientationPatient") is None:
+            status = "not_corrected_missing_metadata"
+        elif view_type not in {"frontal", "lateral"}:
+            status = "not_corrected_insufficient_metadata"
+        else:
+            status = "not_corrected_invalid_metadata"
+    elif transform == ((0, 1), (False, False)):
+        status = "already_conforming"
+    else:
+        status = "corrected"
+    return {
+        "identified_orientation": {
+            "PatientOrientation": _plain_orientation(dicom.get("PatientOrientation")),
+            "ImageOrientationPatient": _plain_orientation(dicom.get("ImageOrientationPatient")),
+            "ViewPosition": dicom.get("ViewPosition"),
+        },
+        "transformation": {
+            "permutation": transform[0], "flips": transform[1]
+        } if transform is not None else None,
+        "status": status,
+    }
+
+
+def _plain_orientation(value):
+    return list(value) if isinstance(value, MultiValue) else value
+
+
+def _process_xray_view(view):
+    header = getattr(view, "header", {})
+    transform = _xray_orientation_transform(
+        header.get("PatientOrientation"),
+        header.get("ImageOrientationPatient"),
+        getattr(view, "view_type", None),
+        getattr(view, "view_position", None),
+    )
+    processor = XRayProcessor(view.get_raw_array(), view)
+    processor.orientation_transform = transform
+    processed_array = processor.process()
+    view.orientation_correction = _xray_orientation_audit(
+        header, getattr(view, "view_type", None), transform
+    )
+    if isinstance(getattr(view, "source_metadata", None), dict):
+        view.source_metadata["orientation_correction"] = view.orientation_correction
+    return processed_array
+
+
+def _ct_geometry_missing(geometry):
+    return not geometry or any(
+        not item.get("orientation_present", item["orientation"] is not None)
+        or not item.get("position_present", item["position"] is not None)
+        or not item.get("pixel_spacing_present", item["pixel_spacing"] is not None)
+        for item in geometry
+    )
+
+
+def _ct_geometry_invalid(geometry):
+    if len(geometry) < 2:
+        return True
+    first = geometry[0]
+    if any(
+        item["orientation"] is None or item["position"] is None
+        or item["pixel_spacing"] is None
+        or np.any(np.asarray(item["pixel_spacing"]) <= 0)
+        or not np.allclose(item["orientation"], first["orientation"], atol=1e-4)
+        or not np.allclose(item["pixel_spacing"], first["pixel_spacing"], atol=1e-4)
+        for item in geometry
+    ):
+        return True
+    orientation = np.asarray(first["orientation"], dtype=float).reshape(2, 3)
+    if not np.allclose(np.linalg.norm(orientation, axis=1), 1, atol=1e-3):
+        return True
+    if not np.isclose(np.dot(orientation[0], orientation[1]), 0, atol=1e-3):
+        return True
+    positions = np.asarray([item["position"] for item in geometry], dtype=float)
+    steps = np.diff(positions, axis=0)
+    length = np.linalg.norm(steps[0])
+    return (
+        length == 0
+        or not np.allclose(steps, steps[0], rtol=1e-3, atol=1e-3)
+        or not np.allclose(orientation @ (steps[0] / length), 0, atol=1e-3)
+    )
+
+
+def _ct_orientation_audit(geometry, patient_position, transform):
+    if transform is None:
+        if _ct_geometry_missing(geometry):
+            status = "not_corrected_missing_metadata"
+        elif _ct_geometry_invalid(geometry):
+            status = "not_corrected_invalid_metadata"
+        else:
+            status = "not_corrected_insufficient_metadata"
+    elif transform == (tuple(range(3)), (False, False, False)):
+        status = "already_conforming"
+    else:
+        status = "corrected"
+    identified = None
+    if geometry:
+        identified = {
+            "ImageOrientationPatient": geometry[0]["orientation"],
+            "ImagePositionPatient": geometry[0]["position"],
+            "PixelSpacing": geometry[0]["pixel_spacing"],
+        }
+    return {
+        "identified_orientation": identified,
+        "patient_position": patient_position,
+        "transformation": {
+            "permutation": transform[0], "flips": transform[1]
+        } if transform is not None else None,
+        "status": status,
+    }
+
+
+_CANONICAL_CT_DIRECTIONS_LPS = np.array(
+    [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]]
+)
+
+
 def get_middle_dicom_filedataset(func):
     """If dicom FileDataset is already loaded in object(during init), uses it.
     Otherwise, loads from disk and passes it to function
@@ -317,9 +552,7 @@ class XRayView(BaseDicomFile):
         """
         Returns the preprocessed array of the X Ray View
         """
-        processed_array = XRayProcessor(self.get_raw_array(), self).process()
-
-        return processed_array
+        return _process_xray_view(self)
 
     @get_dicom_filedataset(header_only=True)
     def _get_windowing_information(
@@ -778,6 +1011,34 @@ class CTScanDirectory(BaseDicomDir):
     def spacing(self) -> tuple[float, float, float]:
         return self._get_voxel_spacing()
 
+    def orientation_transform(self):
+        geometry = getattr(self, "_used_dicom_geometry", None)
+        if not geometry:
+            return None
+        return _ct_orientation_transform(geometry, self._stacked_affine)
+
+    def _stacked_affine(self):
+        geometry = self._used_dicom_geometry
+        first = geometry[0]
+        return self._make_affine(
+            first["orientation"], first["pixel_spacing"], first["position"],
+            geometry[-1]["position"], len(geometry),
+        )
+
+    def _input_spacing(self):
+        geometry = getattr(self, "_used_dicom_geometry", None)
+        if not _ct_geometry_missing(geometry) and not _ct_geometry_invalid(geometry):
+            return tuple(np.linalg.norm(self._stacked_affine()[:3, :3], axis=0))
+        return self.spacing
+
+    def orientation_audit(self):
+        geometry = getattr(self, "_used_dicom_geometry", None) or []
+        position = self.header.get("PatientPosition")
+        transform = self.orientation_transform()
+        return _ct_orientation_audit(
+            geometry, str(position) if position else None, transform
+        )
+
     @property
     def _is_reversed(self) -> bool:
         """
@@ -810,13 +1071,18 @@ class CTScanDirectory(BaseDicomDir):
 
         first = dicoms_sorted[0]
         last = dicoms_sorted[-1]
+        return self._make_affine(
+            dicom.image_orientation_patient, dicom.pixel_spacing,
+            [float(x) for x in first.image_position_patient],
+            [float(x) for x in last.image_position_patient], len(dicoms_sorted),
+        )
 
-        n = len(dicoms_sorted)
-
+    @staticmethod
+    def _make_affine(orientation, spacing, t1, tn, n):
+        dr, dc = spacing
         # ImageOrientationPatient is a list of 6 floats: [i1, i2, i3, i4, i5, i6]
         # i1, i2, i3 are the row direction cosine
         # i4, i5, i6 are the column direction cosine
-        orientation = dicom.image_orientation_patient
         if orientation is None:
             orientation = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
         else:
@@ -825,12 +1091,6 @@ class CTScanDirectory(BaseDicomDir):
         i1, i2, i3, i4, i5, i6 = orientation
 
         # Pixel spacing is (row_spacing, col_spacing)
-        dr, dc = dicom.pixel_spacing
-
-        # ImagePositionPatient is (x, y, z)
-        t1 = [float(x) for x in first.image_position_patient]
-        tn = [float(x) for x in last.image_position_patient]
-
         affine = np.zeros((4, 4))
 
         # Column 0: row direction cosine * row spacing
@@ -904,6 +1164,17 @@ class CTScanDirectory(BaseDicomDir):
             loaded_count, len(dicoms), use_z_ordering, reverse_order
         )
         self._used_dicom_paths = [Path(dicom.filename) for dicom in dicoms if getattr(dicom, "filename", None)]
+        self._used_dicom_geometry = [
+            {
+                "orientation": _geometry_values(dicom.get("ImageOrientationPatient"), 6),
+                "position": _geometry_values(dicom.get("ImagePositionPatient"), 3),
+                "pixel_spacing": _geometry_values(dicom.get("PixelSpacing"), 2),
+                "orientation_present": dicom.get("ImageOrientationPatient") is not None,
+                "position_present": dicom.get("ImagePositionPatient") is not None,
+                "pixel_spacing_present": dicom.get("PixelSpacing") is not None,
+            }
+            for dicom in dicoms
+        ]
         arrays = [dicom.pixel_array for dicom in dicoms]
 
         array = np.stack(arrays, axis=-1)
@@ -929,9 +1200,13 @@ class CTScanDirectory(BaseDicomDir):
 
     def _get_array(self) -> np.ndarray:
         array = self._get_raw_array()
-        # array = self._preprocess_array(array=array, shift_0=shift_0)
-        # pass the entire scan directory instead of just a slice
-        array = CTProcessor(array=array, scan=self).process()
+        processor = CTProcessor(array=array, scan=self)
+        array = processor.process()
+        self.processed_spacing = (
+            tuple(float(value) for value in processor.spacing)
+            if processor.orientation_transform is not None else (1.0, 1.0, 1.0)
+        )
+        self.orientation_correction = self.orientation_audit()
         return array
 
     def _get_processor(self, shift_0: bool = True, **kwargs) -> CTProcessor:

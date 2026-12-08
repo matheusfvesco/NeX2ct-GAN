@@ -30,15 +30,23 @@ class DRRGenerator:
         **kwargs,
     ):
         self.dicom = ctdirectory.dicom
+        self.orientation_audit = {}
+        self.orientation_status = "not_corrected_insufficient_metadata"
 
-        self.spacing = np.array(list(ctdirectory.spacing))
         if not custom_process_order:
             self.volume = ctdirectory.get_array()
+            correction = getattr(ctdirectory, "orientation_correction", None) or {}
+            if correction.get("status") in {"corrected", "already_conforming"}:
+                self.orientation_status = "already_conforming"
+            else:
+                self.orientation_status = correction.get("status", self.orientation_status)
             processor = CTProcessor(array=self.volume, scan=ctdirectory)
             processor._normalize()
             self.volume = processor.array
-            target_spacing = 1.0
-            self.spacing = np.array([target_spacing, target_spacing, target_spacing])
+            self.spacing = np.asarray(
+                getattr(ctdirectory, "processed_spacing", (1.0, 1.0, 1.0)),
+                dtype=float,
+            )
         else:
             if not kwargs:  # if no kwargs provided, allows the use of cache
                 array = ctdirectory.get_raw_array(**kwargs)
@@ -46,10 +54,13 @@ class DRRGenerator:
                 array = ctdirectory._get_raw_array(**kwargs)
             # pass full directory so custom processing functions can
             # inspect scan-level metadata if required
-            self.volume = CTProcessor(array=array, scan=ctdirectory)._process_compose(
-                custom_process_order
-            )
-        # TODO: replace spacing being taken from ctdirectory to instead use the new spacing from the CTProcessor 
+            processor = CTProcessor(array=array, scan=ctdirectory)
+            processor._process_compose(custom_process_order)
+            processor._apply_orientation()
+            if processor.orientation_transform is not None:
+                self.orientation_status = "already_conforming"
+            self.volume = processor.array
+            self.spacing = np.asarray(processor.spacing, dtype=float)
         self.frontal_view = self.generate_drr_from_string("frontal")
         self.lateral_view = self.generate_drr_from_string("lateral")
 
@@ -216,4 +227,9 @@ class DRRGenerator:
         img = cv2.normalize(
             img, None, alpha=0, beta=255, norm_type=cv2.NORM_MINMAX, dtype=cv2.CV_32F
         )
+        self.orientation_audit[view_type] = {
+            "identified_orientation": view_type,
+            "transformation": {"pose_radians": [theta, phi, gamma]},
+            "status": self.orientation_status,
+        }
         return img

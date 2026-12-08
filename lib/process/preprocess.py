@@ -128,6 +128,7 @@ class XRayProcessor(BaseProcessor):
         """
         super().__init__(array=array, dicom=dicom)
         self.dicom: XRayView = self.dicom
+        self.orientation_transform = None
 
     @property
     def view_position(self):
@@ -150,6 +151,10 @@ class XRayProcessor(BaseProcessor):
             np.ndarray: The processed image array.
         """
         self._apply_photometric()
+        if self.orientation_transform is not None:
+            from lib.dicom import _reorient_array
+
+            self.array = _reorient_array(self.array, self.orientation_transform)
         self._resize()
         self._normalize()
 
@@ -329,7 +334,8 @@ class CTProcessor(BaseProcessor):
         self.dicom: CTSlice = scan.dicom
 
         self.pixel_spacing = self.dicom.pixel_spacing
-        self.spacing = self.scan.spacing
+        self.spacing = self.scan._input_spacing()
+        self.orientation_transform = self.scan.orientation_transform()
 
     @property
     def image_position_patient(self):
@@ -351,11 +357,19 @@ class CTProcessor(BaseProcessor):
         # shifts everything by +1024
         #self._rescale()
         self._transform_to_lidc_format()
+        self._apply_orientation()
         # self._set_max_to_min()
         #self._normalize()
         # self._resize()
 
         return self.array
+
+    def _apply_orientation(self):
+        if self.orientation_transform is not None:
+            from lib.dicom import _reorient_array
+
+            self.array = np.ascontiguousarray(_reorient_array(self.array, self.orientation_transform))
+            self.spacing = tuple(self.spacing[index] for index in self.orientation_transform[0])
 
     def _process_compose(self, transforms: list[str]):
         """
@@ -605,7 +619,7 @@ class CTProcessor(BaseProcessor):
         volume is written back to ``self.array`` and the ``spacing``
         attribute is updated so that later code is aware of the new spacing.
         """
-        original_spacing = np.array(list(self.scan.spacing), dtype=float)
+        original_spacing = np.array(self.spacing, dtype=float)
         if original_spacing.size != 3:
             raise ValueError("expected 3 spacing values for CT volume")
 
@@ -630,10 +644,15 @@ class CTProcessor(BaseProcessor):
             tensor, size=target_size, mode="trilinear", align_corners=True
         )
 
+        old_shape = np.asarray(self.array.shape, dtype=float)
         self.array = resampled_tensor.squeeze().numpy()
 
         # update stored spacing information for downstream consumers
-        self.spacing = np.array([target_spacing, target_spacing, target_spacing])
+        self.spacing = np.asarray([
+            original_spacing[index] * (old_shape[index] - 1) / (self.array.shape[index] - 1)
+            if self.array.shape[index] > 1 else target_spacing
+            for index in range(3)
+        ])
 
     def _crop(self, target_size: int = 320) -> None:
         """
@@ -667,9 +686,15 @@ class CTProcessor(BaseProcessor):
         # Case B: upsample so that the smallest axis is at least 256
         min_dim = shape.min()
         if min_dim < 256:
+            old_shape = shape.copy()
             scale = 256.0 / float(min_dim)
             arr = ndimage.zoom(arr, zoom=scale, order=3)
             shape = np.array(arr.shape, dtype=int)
+            self.spacing = np.asarray([
+                self.spacing[index] * (old_shape[index] - 1) / (shape[index] - 1)
+                if shape[index] > 1 else self.spacing[index]
+                for index in range(3)
+            ])
 
         # centre crop any dimension that exceeds the target size
         slices = []

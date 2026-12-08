@@ -434,6 +434,8 @@ class PatientDataStorer:
             "frontal": source_records["frontal"],
             "lateral": source_records["lateral"],
         }
+        if getattr(drr_generator, "orientation_audit", None):
+            metadata_observations["drr_orientation"] = drr_generator.orientation_audit
         provenance = {
             "schema_version": 1,
             "run_id": getattr(self, "run_id", None),
@@ -531,6 +533,9 @@ class PatientDataStorer:
         ct_record["series_summary"] = getattr(ct_scan, "series_summary", {
             "status": "not_observed_during_montage",
         })
+        ct_record["orientation_correction"] = getattr(
+            ct_scan, "orientation_correction", None
+        )
         records = {"ct": ct_record}
         for role, image in (("frontal", frontal_view), ("lateral", lateral_view)):
             record = getattr(image, "source_metadata", None)
