@@ -9,6 +9,7 @@ import pytest
 import preprocess
 from lib.data.audit import DicomAudit, EventJournal
 from lib.data.dicom import DicomDataset
+from lib.data.inventory import plan_preprocessing_subset
 
 
 @pytest.fixture
@@ -84,7 +85,11 @@ def diagnostic_run(tmp_path, monkeypatch):
 
     plan_calls = []
 
-    def select_plan(data_root, dataset_names, count, event_journal=None):
+    def select_plan(data_root, dataset_names, count, event_journal=None, *, patient_ids=None):
+        if patient_ids is not None:
+            return plan_preprocessing_subset(
+                data_root, dataset_names, count, event_journal, patient_ids=patient_ids,
+            )
         plan_calls.append(count)
         selected = {"a": ["a-0", "a-1", "a-2"], "b": ["b-0", "b-1", "b-2"],
                     "c": [] if empty_source[0] else ["c-0", "c-3", "c-2"]}
@@ -137,6 +142,26 @@ def diagnostic_run(tmp_path, monkeypatch):
         return json.loads(report_path.read_text()), attempts.copy()
 
     return run, empty_source, plan_calls
+
+
+def test_explicit_subset_runs_only_requested_patients(diagnostic_run, caplog):
+    run, _, _ = diagnostic_run
+    index = Path("data/gan_dataset/metadata.csv")
+    index.parent.mkdir()
+    index.write_text(
+        "Collection,Subject ID,File Location,Modality,Series UID,Study UID\n"
+        "b,b-0,b/b-0/series,CT,1,study\n"
+        "b,b-1,b/b-1/series,CT,2,study\n"
+        "c,c-3,c/c-3/series,CT,3,study\n"
+    )
+    report, attempts = run("--subset-patients", "b-1, c-3")
+    assert attempts == ["b-1"]
+    assert report["subset"]["selected_by_source"] == {"b": ["b-1"], "c": ["c-3"]}
+    assert report["subset"]["algorithm"] == "explicit_patient_ids"
+    assert report["subset"]["seed"] is None
+    assert "Requested patient c-3 was not processed (discarded)" in caplog.text
+    with pytest.raises(ValueError, match="Patient IDs not found in the index: missing-1, missing-2"):
+        run("--subset-patients", "b-1,missing-2,missing-1")
 
 
 def test_subset_runs_two_per_source_and_keeps_diagnostic_results_separate(diagnostic_run):

@@ -66,12 +66,15 @@ def _read_preprocessing_indexes(data_root, dataset_names):
     return collections, index_hashes, detected_sources
 
 
-def _select_preprocessing_patients(collections, detected_sources, count):
+def _select_preprocessing_patients(collections, detected_sources, count, patient_ids=None):
     selected_by_source = {}
     summary = {}
     for source in sorted(detected_sources):
         patients = collections[source]
-        selected = sorted(_rank_subset_patients(patients, source, SUBSET_SEED)[:count])
+        selected = sorted(
+            _rank_subset_patients(patients, source, SUBSET_SEED)[:count]
+            if patient_ids is None else patient_ids.intersection(patients)
+        )
         selected_by_source[source] = selected
         summary[source] = {
             "candidate_count": len(patients),
@@ -88,6 +91,8 @@ def _select_preprocessing_patients(collections, detected_sources, count):
         for patient in patients:
             selected_sources_by_patient[patient].append(source)
     selected_patient_ids = sorted(selected_sources_by_patient)
+    if patient_ids is not None and (missing := patient_ids.difference(selected_patient_ids)):
+        raise ValueError(f"Patient IDs not found in the index: {', '.join(sorted(missing))}")
     return selected_by_source, summary, dict(selected_sources_by_patient), selected_patient_ids
 
 
@@ -116,16 +121,16 @@ def _resolve_selected_patient_roots(collections, selected_patient_ids):
     return patient_roots, root_sources, missing_series
 
 
-def plan_preprocessing_subset(data_root, dataset_names, count, event_journal=None):
+def plan_preprocessing_subset(data_root, dataset_names, count, event_journal=None, *, patient_ids=None):
     """Select candidate IDs and their patient roots from indexes without opening DICOMs."""
-    if count <= 0:
+    if patient_ids is None and count <= 0:
         raise ValueError("Subset count must be a positive integer")
     try:
         collections, index_hashes, detected_sources = _read_preprocessing_indexes(
             data_root, dataset_names
         )
         selected_by_source, summary, selected_sources_by_patient, selected_patient_ids = (
-            _select_preprocessing_patients(collections, detected_sources, count)
+            _select_preprocessing_patients(collections, detected_sources, count, patient_ids)
         )
         patient_roots, root_sources, missing_series = _resolve_selected_patient_roots(
             collections, selected_patient_ids
@@ -150,9 +155,12 @@ def plan_preprocessing_subset(data_root, dataset_names, count, event_journal=Non
         "index_hashes": index_hashes,
         "summary": summary,
     }
+    if patient_ids is not None:
+        plan.update(algorithm="explicit_patient_ids", seed=None)
     if event_journal is not None:
         event_journal.record_subset_selection(
-            selected_by_source, index_hashes, SUBSET_ALGORITHM, SUBSET_SEED
+            selected_by_source, index_hashes, plan.get("algorithm", SUBSET_ALGORITHM),
+            plan.get("seed", SUBSET_SEED),
         )
         event_journal.record_missing_subset_series(missing_series)
         event_journal.flush()
@@ -195,8 +203,8 @@ def preprocessing_subset_context(plan, count, source_root, processing_hashes):
         return {}
     return {
         "subset_limit": count,
-        "subset_algorithm": SUBSET_ALGORITHM,
-        "subset_seed": SUBSET_SEED,
+        "subset_algorithm": plan.get("algorithm", SUBSET_ALGORITHM),
+        "subset_seed": plan.get("seed", SUBSET_SEED),
         "diagnostic_output": True,
         "metadata_index_sha256": plan["index_hashes"],
         "processing_source_sha256": {

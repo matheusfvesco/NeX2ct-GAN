@@ -32,11 +32,22 @@ import hashlib
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    subset_options = parser.add_mutually_exclusive_group()
+    subset_options.add_argument(
         "--subset", nargs="?", const="3", metavar="X",
         help="Create an isolated diagnostic dataset with up to X patients per source (default: 3)",
     )
+    subset_options.add_argument(
+        "--subset-patients", metavar="ID1,ID2,...",
+        help="Create an isolated diagnostic dataset for the specified patient IDs",
+    )
     args = parser.parse_args(argv)
+    patient_ids = None
+    if args.subset_patients is not None:
+        patient_ids = {patient.strip() for patient in args.subset_patients.split(",")}
+        if "" in patient_ids:
+            parser.error("--subset-patients requires a comma-separated list of non-empty IDs")
+    is_subset = args.subset is not None or patient_ids is not None
     if args.subset is not None:
         try:
             args.subset = int(args.subset)
@@ -47,7 +58,7 @@ def main(argv=None):
 
     run_id = datetime.now(timezone.utc).isoformat()
     subset_run_dir = None
-    if args.subset is not None:
+    if is_subset:
         subset_run_dir = Path("output/preprocess/subset") / run_id.replace(":", "-")
         subset_run_dir.mkdir(parents=True)
 
@@ -56,7 +67,7 @@ def main(argv=None):
         logger_name="preprocess" if subset_run_dir is None else f"preprocess-subset-{subset_run_dir.name}",
         experiment_name="creating gan dataset",
         filename_comment="preprocess",
-        log_dir=subset_run_dir / "logs" if args.subset is not None else "logs",
+        log_dir=subset_run_dir / "logs" if is_subset else "logs",
     )
 
     DATA_ROOT = Path("data")
@@ -64,16 +75,16 @@ def main(argv=None):
     DATASETS = ["MIDRC-RICORD-1A", "MIDRC-RICORD-1C", "LIDC-IDRI"]
     DATASETS = ["gan_dataset"]
 
-    if args.subset is not None:
+    if is_subset:
         SAVE_ROOT = subset_run_dir / "GAN-dataset"
     SAVE_ROOT.mkdir(parents=True, exist_ok=True)
 
     subset_plan = None
     event_journal = None
-    if args.subset is not None:
+    if is_subset:
         event_journal = EventJournal(SAVE_ROOT.parent / "audit" / "events.jsonl", batch=True)
         subset_plan = plan_preprocessing_subset(
-            DATA_ROOT, DATASETS, args.subset, event_journal
+            DATA_ROOT, DATASETS, args.subset, event_journal, patient_ids=patient_ids,
         )
         subset_plan["event_journal"] = event_journal
 
@@ -135,7 +146,7 @@ def main(argv=None):
     with open(SAVE_ROOT.parent / "raw_data_summary.csv", "w") as f:
         if data_summary:
             raw_summary_fields = data_summary[0].keys()
-        elif args.subset is not None:
+        elif is_subset:
             raw_summary_fields = ["patient"]
         else:
             raw_summary_fields = data_summary[0].keys()
@@ -269,7 +280,7 @@ def main(argv=None):
         f"Writing per patient summary to {SAVE_ROOT.parent / 'filtered_data_summary.csv'}..."
     )
     with open(SAVE_ROOT.parent / "filtered_data_summary.csv", "w") as f:
-        filtered_summary_fields = ["patient"] if args.subset is not None and not data_summary else data_summary[0].keys()
+        filtered_summary_fields = ["patient"] if is_subset and not data_summary else data_summary[0].keys()
         writer = csv.DictWriter(
             f=f, fieldnames=filtered_summary_fields, delimiter=";"
         )
@@ -416,6 +427,12 @@ def main(argv=None):
     writing_progress_bar.close()
     if event_journal is not None:
         event_journal.log_subset_summary(logger, subset_summary)
+    if patient_ids is not None:
+        for patient in sorted(patient_ids):
+            outcome = subset_plan.get("outcomes", {}).get(patient, "pending")
+            if outcome != "succeeded":
+                logger.warning("Requested patient %s was not processed (%s); see subset audit events",
+                               patient, outcome)
 
     # TODO access the hdf5 and ensure the stats remain the same, like
     # total number of paired patients.
@@ -472,7 +489,8 @@ def main(argv=None):
     if event_journal is not None:
         event_journal.consolidate(SAVE_ROOT.parent / "audit" / "events.json")
     diagnostic_report, has_subset_issues = preprocessing_subset_report(
-        subset_plan, args.subset, SUBSET_ALGORITHM, SUBSET_SEED,
+        subset_plan, args.subset, selection_context.get("subset_algorithm", SUBSET_ALGORITHM),
+        selection_context.get("subset_seed", SUBSET_SEED),
         SAVE_ROOT.parent / "audit" / "events.json",
     )
     dataset.audit.persist_run_report(
