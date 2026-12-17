@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import csv
 import json
+from datetime import datetime
 from pathlib import Path
 import sys
 
@@ -14,8 +16,8 @@ import h5py
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from lib.data.clinical import validate_interventions
 from lib.data.cohort import Cohort
-from lib.data.audit import DicomAudit, write_json
-from lib.data.temporal import observed_interval
+from lib.data.audit import DicomAudit, resolve_audit_temporal_fields, write_json
+from lib.data.temporal import observed_interval, temporal_observation
 
 
 def _read_json(path: Path, default):
@@ -237,11 +239,21 @@ def export_clinical_audit(
 
 
 def _write_clinical_pairs_csv(rows, output_dir, *, cohort=None):
+    resolved_fields = (
+        "calendar_date", "acquisition_datetime", "source", "precision", "status",
+        "source_comparison", "timezone_status",
+    )
+    delta_fields = (
+        "status", "reason", "calendar_days_signed", "unit", "kind", "ct_calendar_date",
+        "rx_calendar_date", "ct_source", "rx_source", "rx_status",
+    )
     fields = (
         "patient_id", "memberships", "selection_status", "selection_policy", "fallback_reason",
-        "ct", "frontal", "lateral", "intervals", "respiratory_evidence", "annotation_conflict",
+        "ct", "frontal", "lateral", "intervals", "exploratory_intervals", "respiratory_evidence", "annotation_conflict",
         "audit_patient", "processing_events", "intervention", "hdf5_metadata", "hdf5_provenance",
         "hdf5_status", "evaluability",
+        *(f"{role}_resolved_acquisition_{name}" for role in ("frontal", "lateral") for name in resolved_fields),
+        *(f"exploratory_{role}_minus_ct_{name}" for role in ("frontal", "lateral") for name in delta_fields),
     )
     with (output_dir / "clinical_pairs.csv").open("w", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=fields)
@@ -253,6 +265,13 @@ def _write_clinical_pairs_csv(rows, output_dir, *, cohort=None):
                 values["respiratory_evidence"] = row.get(
                     "respiratory_evidence", (row.get("ct") or {}).get("respiratory_evidence"),
                 )
+            for role in ("frontal", "lateral"):
+                resolved = (row.get(role) or {}).get("resolved_acquisition") or {}
+                delta = (row.get("exploratory_intervals") or {}).get(f"{role}_minus_ct") or {}
+                values.update({f"{role}_resolved_acquisition_{name}": resolved.get(name)
+                               for name in resolved_fields})
+                values.update({f"exploratory_{role}_minus_ct_{name}": delta.get(name)
+                               for name in delta_fields})
             writer.writerow({
                 key: json.dumps(value, ensure_ascii=False, sort_keys=True)
                 if isinstance(value, (dict, list, tuple)) else value
@@ -262,6 +281,7 @@ def _write_clinical_pairs_csv(rows, output_dir, *, cohort=None):
 
 def _export_processing_run(report, output_dir):
     """Export the actual preprocessing contract without reopening DICOM or HDF5."""
+    resolve_audit_temporal_fields(report)
     output_dir.mkdir(parents=True, exist_ok=True)
     splits_dir = report.get("splits_dir") or (report.get("selection") or {}).get("splits_dir")
     cohort = Cohort(splits_dir or Path(__file__).resolve().parents[1] / "splits")
@@ -283,7 +303,7 @@ def _export_processing_run(report, output_dir):
     summary = {"denominator": len(rows), "analysis_stage": "processing_observations_not_final_d14",
                "temporal_intervals": {},
                "temporal_conclusion": {"status": "inconclusive",
-                                       "reason": "No scientific defensibility criterion supplied"}}
+                                        "reason": "No scientific defensibility criterion supplied"}}
     for name in ("frontal_minus_ct", "lateral_minus_ct", "lateral_minus_frontal"):
         available = [row["intervals"][name] for row in rows
                      if row["intervals"][name]["status"] == "available"]
@@ -316,16 +336,75 @@ def _export_processing_run(report, output_dir):
     return rows
 
 
+def _rx_time_diagnostic(record):
+    observation = temporal_observation(record)
+    raw = observation["raw_fields"]
+    return {
+        "raw_fields": raw,
+        "status": observation["status"],
+        "source": observation["source"],
+        "precision": observation["precision"],
+        "fallback_used": observation["fallback_used"],
+        "source_comparison": observation.get("source_comparison"),
+        "parsed_datetime": isinstance(observation["parsed"], datetime),
+    }
+
+
+def _diagnose_lidc_temporal(report):
+    """Explain the existing interval verdict using only stored RX metadata."""
+    rows = []
+    for sample in report["samples"]:
+        frontal, lateral = sample.get("frontal"), sample.get("lateral")
+        collection = (sample.get("collection") or "").strip()
+        if collection.startswith(("b'", 'b"')) and collection[-1] == collection[1]:
+            collection = collection[2:-1].strip()
+        if collection != "LIDC-IDRI" or not frontal or not lateral:
+            continue
+        interval = observed_interval(frontal, lateral, sample.get("comparability_evidence"),
+                                     sign="lateral_minus_frontal")
+        views = {"frontal": _rx_time_diagnostic(frontal), "lateral": _rx_time_diagnostic(lateral)}
+        rows.append({
+            "sample_id": sample.get("sample_id"), "patient_id": sample.get("patient_id"),
+            **views, "interval": interval,
+            "both_acquisition_time_tags": all(view["raw_fields"].get("AcquisitionTime") for view in views.values()),
+            "both_parsed_datetimes": all(view["parsed_datetime"] for view in views.values()),
+        })
+    unavailable = [row for row in rows if row["interval"]["status"] != "available"]
+    return {
+        "run_id": report.get("run_id"), "source": "stored_run_metadata",
+        "paired_samples": len(rows), "available": len(rows) - len(unavailable),
+        "unavailable": len(unavailable),
+        "unavailable_by_reason": dict(Counter(row["interval"]["reason"] for row in unavailable)),
+        "unavailable_with_both_acquisition_time_tags": sum(row["both_acquisition_time_tags"] for row in unavailable),
+        "unavailable_with_both_parsed_datetimes": sum(row["both_parsed_datetimes"] for row in unavailable),
+        "pairs": rows,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", type=Path, help="Consolidated preprocessing audit/run.json")
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--audit", type=Path)
     parser.add_argument("--events", type=Path)
-    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--diagnose-lidc-temporal", action="store_true",
+                        help="Print the LIDC-IDRI frontal–lateral diagnostic JSON without exporting files")
     parser.add_argument("--interventions", type=Path)
     parser.add_argument("--hdf5-root", type=Path)
     args = parser.parse_args(argv)
+    if args.diagnose_lidc_temporal:
+        if not args.run or not args.run.is_file():
+            parser.error("--diagnose-lidc-temporal requires an existing --run file")
+        if any((args.output_dir, args.manifest, args.audit, args.events, args.interventions, args.hdf5_root)):
+            parser.error("--diagnose-lidc-temporal only accepts --run")
+        report = _read_json(args.run, None)
+        if not isinstance(report, dict) or not isinstance(report.get("samples"), list):
+            parser.error("--run must contain a consolidated report with a samples array")
+        print(json.dumps(_diagnose_lidc_temporal(report), indent=2, sort_keys=True))
+        return 0
+    if not args.output_dir:
+        parser.error("--output-dir is required for export")
     if args.run:
         args.manifest = args.audit = args.events = args.run
     elif not all((args.manifest, args.audit, args.events)):

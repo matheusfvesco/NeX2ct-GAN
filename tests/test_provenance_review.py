@@ -364,12 +364,14 @@ def test_run_cli_exports_pairs_with_deltas_metadata_and_all_existing_memberships
     with (output / "clinical_pairs.csv").open(newline="", encoding="utf-8") as stream:
         rows = list(csv.DictReader(stream))
     current, old = rows
-    assert tuple(current) == (
+    assert tuple(current)[:19] == (
         "patient_id", "memberships", "selection_status", "selection_policy", "fallback_reason",
-        "ct", "frontal", "lateral", "intervals", "respiratory_evidence", "annotation_conflict",
+        "ct", "frontal", "lateral", "intervals", "exploratory_intervals", "respiratory_evidence", "annotation_conflict",
         "audit_patient", "processing_events", "intervention", "hdf5_metadata", "hdf5_provenance",
         "hdf5_status", "evaluability",
     )
+    assert "frontal_resolved_acquisition_calendar_date" in current
+    assert "exploratory_frontal_minus_ct_calendar_days_signed" in current
     assert json.loads(current["memberships"]) == ["real_test.txt", "synthetic_test.txt"]
     assert json.loads(current["ct"])["metadata"]["PatientAge"] == "000Y"
     assert json.loads(current["ct"])["metadata"]["portable_acquisition_evidence"] == {
