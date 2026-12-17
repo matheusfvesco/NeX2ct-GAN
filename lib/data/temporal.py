@@ -333,6 +333,75 @@ def temporal_observation(candidate):
     }
 
 
+def resolve_acquisition_observation(candidate):
+    """Resolve LIDC audit fields without changing the shared temporal parser."""
+    summary = candidate.get("temporal_summary")
+    temporal = (summary.get("first_observed") if summary is not None else candidate.get("temporal")) or {}
+    fields = temporal.get("raw_fields") or candidate.get("metadata") or {}
+    dt = str(fields.get("AcquisitionDateTime") or "").strip()
+    da = str(fields.get("AcquisitionDate") or "").strip()
+    tm = str(fields.get("AcquisitionTime") or "").strip()
+    offset = str(fields.get("TimezoneOffsetFromUTC") or "").strip() or None
+    match = _DT.fullmatch(dt)
+    explicit_offset = match.group("offset") if match else None
+    try:
+        ambiguous_zone = bool(explicit_offset and offset and _offset(explicit_offset) != _offset(offset))
+        _offset(offset)
+        _offset(explicit_offset)
+    except ValueError:
+        ambiguous_zone = True
+    dt_source = _read_source(dt, "AcquisitionDateTime", offset) if dt else None
+    if dt_source and dt_source["status"] == "invalid" and ambiguous_zone and match:
+        dt_source = _read_source(match.group("calendar")[:8], "AcquisitionDateTime", None)
+    date_source = _read_source(da, "AcquisitionDate", None) if da else None
+    combined_source = None
+    if da and tm and len(da) == 8 and da.isdigit() and _TM.fullmatch(tm):
+        combined_source = _read_source(da + tm, "AcquisitionDate+AcquisitionTime", offset)
+
+    candidates = [source for source in (dt_source, combined_source, date_source)
+                  if source is not None and source["status"] != "invalid"]
+    comparison = "single_source" if candidates else None
+    if len(candidates) > 1 and candidates[0] is dt_source:
+        left, right = candidates[:2]
+        try:
+            comparison = _source_comparison(left, right)
+        except (OverflowError, ValueError):
+            comparison = "incomparable_timezone"
+        if left["parsed"] and right["parsed"] and left["raw"][:8] != right["raw"][:8]:
+            comparison = "conflict"
+    usable = [source for source in candidates if source["parsed"] is not None] or candidates
+    chosen = max(usable, key=lambda source: (PRECISIONS.index(source["precision"]),
+                                             source["source"] == "AcquisitionDateTime")) if usable else None
+    parsed = chosen["parsed"] if chosen else None
+    calendar = parsed.date() if isinstance(parsed, datetime) else parsed if type(parsed) is date else None
+    precision = chosen.get("precision") if chosen else None
+    status = ("conflict" if comparison == "conflict" else
+              "valid" if type(parsed) is date else chosen["status"] if chosen else
+              "invalid" if dt or da or tm else "missing")
+    timezone_status = ("ambiguous" if ambiguous_zone or comparison == "incomparable_timezone" else
+                       "explicit" if chosen and chosen.get("timezone") else
+                       "unspecified" if isinstance(parsed, datetime) else "not_applicable")
+    value = parsed.isoformat() if isinstance(parsed, datetime) and timezone_status != "ambiguous" else None
+    if parsed is not None and value is None:
+        precision = "day"
+    return {
+        "calendar_date": calendar.isoformat() if calendar else None,
+        "acquisition_datetime": value,
+        "source": chosen.get("source") if chosen else None,
+        "precision": precision,
+        "status": status,
+        "source_comparison": comparison,
+        "timezone_status": timezone_status,
+    }
+
+
+def is_lidc_collection(collection):
+    value = str(collection or "").strip()
+    if value.startswith(("b'", 'b"')) and len(value) >= 3 and value[-1] == value[1]:
+        value = value[2:-1].strip()
+    return value == "LIDC-IDRI"
+
+
 def _calendar_date(observation):
     """Return the valid calendar component from the selected acquisition source."""
     parsed = observation.get("parsed")
@@ -405,14 +474,14 @@ def _calculate_interval(left, right, evidence, result):
     return {**result, "reason": "incompatible_precision"}
 
 
-def observed_interval(ct, radiograph, evidence=None, *, sign="rx_minus_ct"):
+def observed_interval(ct, radiograph, evidence=None, *, sign="rx_minus_ct", reference_only=False):
     """Report recorded calendar deltas and, separately, comparable clock deltas."""
     result = {"status": "unavailable", "value": None, "unit": None, "precision": None,
               "sign_convention": sign, "calendar_days_signed": None,
               "calendar_days_absolute": None, "seconds_signed": None,
               "seconds_absolute": None,
               "comparability_evidence": evidence}
-    if not ct or not radiograph:
+    if not ct or (not radiograph and not reference_only):
         return {**result, "reason": "selected_exam_missing"}
     if ct.get("record_format") not in {None, "ct_series_header_v1"}:
         return {**result, "reason": "unsupported_ct_record_format"}
@@ -422,8 +491,10 @@ def observed_interval(ct, radiograph, evidence=None, *, sign="rx_minus_ct"):
         return {**result, "reason": "ct_series_temporal_reference_not_defined"}
     if "temporal_summary" in ct and not ct["temporal_summary"].get("first_observed"):
         return {**result, "reason": "used_ct_acquisition_reference_unavailable"}
-    left = temporal_observation(radiograph)
     right = temporal_observation(ct)
+    if reference_only:
+        return {"right_calendar_date": _calendar_date(right), "right_source": right["source"]}
+    left = temporal_observation(radiograph)
     result.update(left_source=left["source"], right_source=right["source"])
     interval = _calculate_interval(left, right, evidence, result)
     if interval["unit"] == "second" and interval["status"] == "available":

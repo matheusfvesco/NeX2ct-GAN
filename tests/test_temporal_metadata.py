@@ -4,8 +4,65 @@ from datetime import date, datetime, timezone
 
 import pytest
 
-from lib.data.temporal import observed_interval, parse_acquisition_time, summarize_ct_acquisition
+from lib.data.temporal import (
+    is_lidc_collection, observed_interval, parse_acquisition_time, resolve_acquisition_observation,
+    summarize_ct_acquisition,
+)
 from lib.data.selection import select_exams, selected_intervals
+
+
+def test_resolved_acquisition_prefers_agreed_day_and_best_valid_precision():
+    cases = [
+        ({"AcquisitionDateTime": "20240101", "AcquisitionDate": "20240101", "AcquisitionTime": "1200"},
+         ("2024-01-01", "minute", "AcquisitionDate+AcquisitionTime", "valid")),
+        ({"AcquisitionDateTime": "20240102", "AcquisitionDate": "20240101", "AcquisitionTime": "120000"},
+         ("2024-01-01", "second", "AcquisitionDate+AcquisitionTime", "conflict")),
+        ({"AcquisitionDateTime": "20240101120000", "AcquisitionDate": "20240101", "AcquisitionTime": "130000"},
+         ("2024-01-01", "second", "AcquisitionDateTime", "conflict")),
+        ({"AcquisitionDateTime": "2024010112", "AcquisitionDate": "20240101", "AcquisitionTime": "bad"},
+         ("2024-01-01", "hour", "AcquisitionDateTime", "valid")),
+        ({"AcquisitionDate": "20240101", "AcquisitionTime": "bad"},
+         ("2024-01-01", "day", "AcquisitionDate", "valid")),
+        ({"AcquisitionDateTime": "202401", "AcquisitionDate": "202401", "AcquisitionTime": None},
+         (None, "month", "AcquisitionDateTime", "partial")),
+        ({"AcquisitionTime": "120000"}, (None, None, None, "invalid")),
+        ({"AcquisitionDateTime": "20240101120000", "TimezoneOffsetFromUTC": "+9999"},
+         ("2024-01-01", "day", "AcquisitionDateTime", "valid")),
+    ]
+    for fields, expected in cases:
+        resolved = resolve_acquisition_observation({"metadata": fields})
+        actual = (resolved["calendar_date"], resolved["precision"], resolved["source"], resolved["status"])
+        assert actual == expected
+
+
+def test_resolved_acquisition_withholds_datetime_when_timezone_comparison_is_ambiguous():
+    resolved = resolve_acquisition_observation({"metadata": {
+        "AcquisitionDateTime": "20240101120000+0000",
+        "AcquisitionDate": "20240101", "AcquisitionTime": "130000",
+    }})
+    assert resolved["calendar_date"] == "2024-01-01"
+    assert resolved["source_comparison"] == "incomparable_timezone"
+    assert resolved["timezone_status"] == "ambiguous"
+    assert resolved["acquisition_datetime"] is None
+    assert resolved["precision"] == "day"
+
+
+def test_exploratory_audit_requires_a_ct_series_reference():
+    from lib.data.audit import resolve_audit_temporal_fields
+
+    sample = {"collection": "LIDC-IDRI", "ct": {"metadata": {"AcquisitionDate": "20240101"}},
+              "frontal": {"metadata": {"AcquisitionDate": "20240102"}}}
+    report = {"samples": [sample]}
+    resolve_audit_temporal_fields(report)
+    assert sample["exploratory_intervals"]["frontal_minus_ct"]["reason"] == "ct_reference_unavailable"
+    sample["ct"]["temporal_scope"] = "series"
+    resolve_audit_temporal_fields(report)
+    assert sample["exploratory_intervals"]["frontal_minus_ct"]["calendar_days_signed"] == 1
+
+
+@pytest.mark.parametrize("label", ["LIDC-IDRI", "b'LIDC-IDRI '"])
+def test_lidc_collection_labels_include_canonical_and_legacy(label):
+    assert is_lidc_collection(label)
 
 
 @pytest.mark.parametrize(("raw", "precision", "parsed"), [

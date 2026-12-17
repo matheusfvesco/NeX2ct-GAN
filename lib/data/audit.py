@@ -6,10 +6,11 @@ import json
 import os
 import csv
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from lib.data.temporal import is_lidc_collection, observed_interval, resolve_acquisition_observation
 
 AUDIT_SCHEMA_VERSION = 1
 AUDIT_STATUSES = {
@@ -59,6 +60,44 @@ def write_json(path: str | Path, value: dict | list) -> None:
         stream.flush()
         os.fsync(stream.fileno())
     os.replace(temporary, target)
+
+
+def resolve_audit_temporal_fields(report: dict) -> dict:
+    """Add independent LIDC acquisition observations and exploratory day deltas."""
+    for sample in report.get("samples", []):
+        if not is_lidc_collection(sample.get("collection")):
+            continue
+        for role in ("frontal", "lateral"):
+            record = sample.get(role)
+            if record:
+                record["resolved_acquisition"] = resolve_acquisition_observation(record)
+        reference = observed_interval(sample.get("ct"), None, reference_only=True)
+        ct_day = reference.get("right_calendar_date")
+        sample["exploratory_intervals"] = {}
+        for role in ("frontal", "lateral"):
+            rx_record = sample.get(role)
+            rx = (rx_record or {}).get("resolved_acquisition") or {}
+            rx_day = rx.get("calendar_date")
+            delta = date.fromisoformat(rx_day) - ct_day if rx_day and ct_day else None
+            sample["exploratory_intervals"][f"{role}_minus_ct"] = {
+                "status": "available" if delta is not None else "unavailable",
+                "reason": None if delta is not None else (
+                    "selected_exam_missing" if rx_record is None else
+                    "ct_reference_unavailable" if not ct_day else "calendar_date_unavailable"
+                ),
+                "calendar_days_signed": delta.days if delta is not None else None,
+                "unit": "day", "kind": "recorded_calendar_date",
+                "ct_calendar_date": ct_day.isoformat() if ct_day else None, "rx_calendar_date": rx_day,
+                "ct_source": reference.get("right_source"), "rx_source": rx.get("source"),
+                "rx_status": rx.get("status"),
+            }
+    for row in [*report.get("files", []), *report.get("series", [])]:
+        if not is_lidc_collection(row.get("collection") or row.get("dataset")):
+            continue
+        source = row.get("source_metadata") or row.get("representative_metadata")
+        if source:
+            source["resolved_acquisition"] = resolve_acquisition_observation(source)
+    return report
 
 
 def update_processing_results(path: str | Path, patient_results: dict, cohort=None) -> None:
@@ -194,6 +233,7 @@ class DicomAudit:
         """Persist the audit tables and run-level coverage in one place."""
         audit_dir = Path(audit_dir)
         payload = self.to_dict()
+        resolve_audit_temporal_fields(payload)
         write_exam_rows(self, audit_dir / "exams.json", report.get("run_id"), payload=payload)
         self.write_csv(payload, audit_dir / "exams.csv", report.get("run_id"))
         now = datetime.now(timezone.utc).isoformat()
@@ -224,8 +264,7 @@ class DicomAudit:
             row = {"run_id": run_id, **exam}
             source = row.get("source_metadata") or row.get("representative_metadata") or {}
             temporal = source.get("temporal") or row.get("temporal") or {}
-            raw_fields = temporal.get("raw_fields", {})
-            source_fields = source.get("metadata", {})
+            source_fields = {**source.get("metadata", {}), **temporal.get("raw_fields", {})}
             field_status = source.get("field_status") or row.get("field_status", {})
             for field in (
                 "AcquisitionDateTime", "AcquisitionDate", "AcquisitionTime",
@@ -237,7 +276,7 @@ class DicomAudit:
                 "NominalPercentageOfRespiratoryPhase", "StartingRespiratoryPhase",
                 "EndingRespiratoryPhase", "ImagePositionPatient",
             ):
-                row[field] = raw_fields.get(field, source_fields.get(field))
+                row[field] = source_fields.get(field)
                 row[f"{field}_status"] = field_status.get(field, "not_verified")
             if row.get("role") == "ct_series":
                 row["SOPInstanceUID_status"] = "not_applicable"
@@ -249,6 +288,7 @@ class DicomAudit:
                 temporal_source=temporal.get("source"),
                 temporal_precision=temporal.get("precision"),
                 temporal_status=temporal.get("status", "not_verified"),
+                **({f"resolved_acquisition_{key}": value for key, value in source.get("resolved_acquisition", {}).items()} if is_lidc_collection(row.get("collection") or row.get("dataset")) else {}),
             )
             if row.get("role") == "ct_series":
                 for field, value in row.get("series_summary", {}).items():
@@ -386,6 +426,11 @@ def write_exam_rows(audit: DicomAudit, path: str | Path, run_id: str | None = No
             exams.append(row)
     for index, row in enumerate(exams):
         row.update(schema_version=AUDIT_SCHEMA_VERSION, run_id=run_id, record_id=index + 1)
+        source = row.get("source_metadata") or row.get("representative_metadata") or {}
+        if is_lidc_collection(row.get("collection") or row.get("dataset")):
+            resolved = source.get("resolved_acquisition")
+            if resolved:
+                row["resolved_acquisition"] = resolved
         for field in ("path", "relative_path", "dataset", "patient_id", "patient_id_raw",
                       "study_instance_uid", "series_instance_uid", "error_type", "error_message"):
             row.setdefault(field, None)
