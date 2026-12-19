@@ -256,6 +256,65 @@ def test_patch_preserves_source_json_and_real_reader_keys(tmp_path):
     assert source.read_bytes() == original_bytes
 
 
+def test_patch_keeps_drr_for_patient_excluded_from_real_cohort(tmp_path):
+    patcher = load_script("patch_dataset.py")
+    source = tmp_path / "source.h5"
+    with h5py.File(source, "w") as stored:
+        stored.create_dataset("ct", data=np.zeros((2, 2, 2)))
+        stored.create_dataset("xray1", data=np.zeros((2, 2)))
+        stored.create_dataset("xray2", data=np.zeros((2, 2)))
+        stored.create_dataset("real_xray1", data=np.ones((2, 2)))
+        stored.create_dataset("real_xray2", data=np.full((2, 2), 2))
+    original = source.read_bytes()
+    mixed = tmp_path / "mixed" / "patient" / "ct_xray_data.h5"
+
+    assert patcher.process_file(
+        source, tmp_path / "real" / "patient" / "ct_xray_data.h5", mixed,
+        synthetic_only=True,
+    ) == (False, True)
+
+    with h5py.File(mixed, "r") as stored:
+        assert np.all(stored["xray1"][()] == 0)
+        assert np.all(stored["xray2"][()] == 0)
+        assert np.all(stored["real_xray1"][()] == 1)
+        assert np.all(stored["real_xray2"][()] == 2)
+    assert source.read_bytes() == original
+
+
+def test_patch_cli_updates_only_named_mixed_patient(tmp_path):
+    patcher = load_script("patch_dataset.py")
+    source_root = tmp_path / "source"
+    excluded = source_root / "excluded" / "ct_xray_data.h5"
+    other = source_root / "other" / "ct_xray_data.h5"
+    for path in (excluded, other):
+        path.parent.mkdir(parents=True)
+        with h5py.File(path, "w") as stored:
+            stored.create_dataset("ct", data=np.zeros((2, 2, 2)))
+            stored.create_dataset("xray1", data=np.zeros((2, 2)))
+            stored.create_dataset("xray2", data=np.zeros((2, 2)))
+            stored.create_dataset("real_xray1", data=np.ones((2, 2)))
+            stored.create_dataset("real_xray2", data=np.full((2, 2), 2))
+    source_bytes = {path: path.read_bytes() for path in (excluded, other)}
+    output = tmp_path / "real"
+    mixed = tmp_path / "real_mixed"
+    untouched = mixed / "other" / "ct_xray_data.h5"
+    untouched.parent.mkdir(parents=True)
+    untouched.write_bytes(b"keep unchanged")
+
+    assert patcher.main([
+        str(source_root), str(output), "--synthetic-only-patient", "excluded"
+    ]) == 0
+
+    revised = mixed / "excluded" / "ct_xray_data.h5"
+    with h5py.File(revised, "r") as stored:
+        assert np.all(stored["xray1"][()] == 0)
+        assert np.all(stored["xray2"][()] == 0)
+        assert np.all(stored["real_xray1"][()] == 1)
+    assert untouched.read_bytes() == b"keep unchanged"
+    assert not (output / "excluded" / "ct_xray_data.h5").exists()
+    assert {path: path.read_bytes() for path in (excluded, other)} == source_bytes
+
+
 @pytest.mark.parametrize("failed_destination", ["real", "mixed"])
 def test_patch_copy_failure_preserves_previous_destination_and_propagates(tmp_path, monkeypatch, failed_destination):
     patcher = load_script("patch_dataset.py")

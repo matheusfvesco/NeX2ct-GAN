@@ -10,9 +10,13 @@ Legacy usage (positional args):
 Patient-level audit and repair:
     split_samples.py audit --reference-dir splits --output-dir splits/reprocessed
 
-The audit mode treats the eight reference lists as read-only, can optionally
-reproduce the first seed-42 attempt from real and derived HDF5 inventories, and
-writes repaired internal splits and audit reports to separate destinations.
+LIDC-IDRI revision from processed inventories:
+    split_samples.py generate --real-root ... --derived-root ... --output-dir splits
+
+The generate mode reconstructs the corrected internal split from the real and
+derived HDF5 folder-name inventories, then applies the fixed cohort revision.
+The official X2CT lists are fixed inputs and are copied byte-for-byte if absent
+from the output directory.
 
 Outputs two files written to ``save_path``:
     {prefix}_train.txt
@@ -49,6 +53,11 @@ INTERNAL_SPLITS = (
 )
 X2CT_SPLITS = ("x2ct_train.txt", "x2ct_test.txt")
 SEED = 42
+# Corrected internal lists at 6421e65, concatenated in INTERNAL_SPLITS order.
+HISTORICAL_SPLITS_SHA256 = "934b6ce234c0c4b86d9573b98b4663847d757a7782ca1a8f92abbba2d7a2ee96"
+COHORT_EXCLUSIONS = frozenset({
+    "ACRIN-NSCLC-FDG-PET-134", "ACRIN-NSCLC-FDG-PET-164", "AP-2BGM", "AP-ANXW", "COVID-19-AR-16406502",
+})
 
 
 def canonical_patient_id(value):
@@ -199,7 +208,84 @@ def plan_patient_splits(reference_dir, seed=SEED):
     }
 
 
-def split_inventory(root, test_size, seed, inventory_name):
+def apply_lidc_revision(plan):
+    """Apply the fixed real-cohort revision to the reproduced legacy assignment."""
+    outputs = plan["outputs"]
+    patient_of = plan["patient_of"]
+    excluded = COHORT_EXCLUSIONS
+    baseline = {name: list(entries) for name, entries in outputs.items()}
+    real_names = ("real_train.txt", "real_test.txt")
+    real_pool = {patient_of[entry] for name in real_names for entry in outputs[name]}
+    if {patient for patient in real_pool if not patient.startswith("LIDC-IDRI-")} != excluded:
+        raise ValueError("Real inventory must contain exactly the five approved non-LIDC exclusions")
+
+    previous_real_test = {patient_of[entry] for entry in outputs["real_test.txt"]}
+    real_test = previous_real_test - excluded
+    if len(real_test) != 16:
+        raise ValueError(f"Expected 16 eligible LIDC-IDRI real-test patients, found {len(real_test)}")
+    eligible_train = sorted({
+        patient_of[entry]
+        for entry in outputs["real_train.txt"]
+        if patient_of[entry].startswith("LIDC-IDRI-")
+        and patient_of[entry] not in plan["x2ct_train"]
+    })
+    if len(eligible_train) < 4:
+        raise ValueError(f"Need four eligible real-training patients, found {len(eligible_train)}")
+    promoted = set(eligible_train[:4])
+    real_test.update(promoted)
+    real_pool -= excluded
+    real_train = real_pool - real_test
+    if len(real_pool) != 197 or len(real_train) != 177 or len(real_test) != 20:
+        raise ValueError("LIDC-IDRI real cohort did not resolve to 177 train and 20 test patients")
+
+    real_entries = baseline["real_train.txt"] + baseline["real_test.txt"]
+    outputs["real_train.txt"] = sorted(entry for entry in real_entries if patient_of[entry] in real_train)
+    outputs["real_test.txt"] = sorted(entry for entry in real_entries if patient_of[entry] in real_test)
+
+    all_entries = [
+        entry for split in ("train", "test") for entry in baseline[f"mixed_{split}.txt"]
+        if patient_of[entry] not in excluded
+    ]
+    mixed_pool = {patient_of[entry] for entry in all_entries}
+    new_test = ({patient_of[entry] for entry in baseline["mixed_test.txt"]} - excluded) | promoted
+    target_test = (len(mixed_pool) + 5) // 10
+    excess = len(new_test) - target_test
+    if excess >= 0:
+        moved = sorted(new_test - real_test)[:excess]
+        new_test.difference_update(moved)
+        source, destination = "test", "train"
+    else:
+        moved = sorted(mixed_pool - new_test - real_pool - plan["x2ct_train"])[:-excess]
+        new_test.update(moved)
+        source, destination = "train", "test"
+    if len(new_test) != target_test or new_test & plan["x2ct_train"]:
+        raise ValueError("Cannot satisfy the mixed/synthetic test quota without leakage")
+    outputs["mixed_train.txt"] = sorted(entry for entry in all_entries if patient_of[entry] not in new_test)
+    outputs["mixed_test.txt"] = sorted(entry for entry in all_entries if patient_of[entry] in new_test)
+    for split in ("train", "test"):
+        outputs[f"synthetic_{split}.txt"] = outputs[f"mixed_{split}.txt"].copy()
+
+    for name in real_names:
+        if {patient_of[entry] for entry in outputs[name]} & excluded:
+            raise ValueError("Excluded patient remains in the real cohort")
+    if real_test & plan["x2ct_train"]:
+        raise ValueError("Real-test patient appears in the X2CT training split")
+    if {patient_of[entry] for entry in outputs["real_test.txt"]} & {
+        patient_of[entry] for name in ("real_train.txt", "synthetic_train.txt", "mixed_train.txt")
+        for entry in outputs[name]
+    }:
+        raise ValueError("Real-test patient appears in a model training split")
+
+    plan["baseline_outputs"] = baseline
+    plan["cohort_exclusions"] = sorted(excluded)
+    plan["cohort_promotions"] = sorted(promoted)
+    plan["quota_moves"] = [
+        {"variant": "synthetic/mixed", "patient_id": patient, "from": source, "to": destination}
+        for patient in moved
+    ]
+
+
+def split_inventory(root, test_size, seed, inventory_name, *, historical=False):
     """Reproduce the legacy first attempt from HDF5 sample-folder names."""
     if not 0 < test_size < 1:
         raise ValueError("Test size must be strictly between 0 and 1")
@@ -214,6 +300,9 @@ def split_inventory(root, test_size, seed, inventory_name):
     samples = sorted(files_by_sample)
     if not samples:
         raise ValueError(f"No HDF5 samples found under {root}")
+    if historical:
+        # These IDs belonged to both original inventories, even if their files are gone.
+        samples = sorted(files_by_sample.keys() | COHORT_EXCLUSIONS)
     shuffled = samples.copy()
     random.Random(seed).shuffle(shuffled)
     test_count = int(test_size * len(shuffled))
@@ -225,10 +314,10 @@ def split_inventory(root, test_size, seed, inventory_name):
     }
 
 
-def first_attempt_from_inventories(real_root, derived_root, test_size, seed):
+def first_attempt_from_inventories(real_root, derived_root, test_size, seed, *, historical=False):
     """Reproduce separate real/derived splits and the legacy mixed precedence."""
-    real = split_inventory(real_root, test_size, seed, "real")
-    synthetic = split_inventory(derived_root, test_size, seed, "derived")
+    real = split_inventory(real_root, test_size, seed, "real", historical=historical)
+    synthetic = split_inventory(derived_root, test_size, seed, "derived", historical=historical)
     real_all = real["train"] | real["test"]
     mixed_files = {sample: list(paths) for sample, paths in synthetic["files_by_sample"].items()}
     for sample, paths in real["files_by_sample"].items():
@@ -458,6 +547,35 @@ def write_audit_reports(plan, report_path, conflicts_path, seed=SEED, test_size=
         },
         "strata": plan["strata"],
     }
+    if "cohort_exclusions" in plan:
+        conflict_report["cohort_revision"] = {
+            "excluded_from_internal_splits": [
+                {
+                    "patient_id": patient,
+                    "reason": "Excluded from real, mixed and synthetic for the LIDC-IDRI cohort revision",
+                }
+                for patient in plan["cohort_exclusions"]
+            ],
+            "promoted_train_to_test": plan["cohort_promotions"],
+            "quota_moves": plan["quota_moves"],
+            "patient_counts_before": {
+                variant: {
+                    split: len({patient_of[entry] for entry in entries})
+                    for split, entries in (
+                        ("train", plan["baseline_outputs"][f"{variant}_train.txt"]),
+                        ("test", plan["baseline_outputs"][f"{variant}_test.txt"]),
+                    )
+                }
+                for variant in ("real", "synthetic", "mixed")
+            },
+            "patient_counts_after": {
+                variant: {
+                    split: len({patient_of[entry] for entry in outputs[f"{variant}_{split}.txt"]})
+                    for split in ("train", "test")
+                }
+                for variant in ("real", "synthetic", "mixed")
+            },
+        }
     write_atomic(conflicts_path, json.dumps(conflict_report, indent=1, ensure_ascii=False) + "\n")
 
     lines = [
@@ -477,6 +595,24 @@ def write_audit_reports(plan, report_path, conflicts_path, seed=SEED, test_size=
         lines.append(
             f"| {variant} | {len(original[train])} | {len(original[test])} | {len(outputs[train])} | {len(outputs[test])} | {after_overlap} |"
         )
+    if "cohort_exclusions" in plan:
+        lines.extend([
+            "",
+            "## LIDC-IDRI cohort revision",
+            "",
+            "Excluded from real, synthetic and mixed:",
+        ])
+        lines.extend(f"- `{patient}`" for patient in plan["cohort_exclusions"])
+        lines.extend([
+            "",
+            "Promoted real train-to-test patients: " + ", ".join(plan["cohort_promotions"]),
+            "",
+            "Additional test-quota moves: " + "; ".join(
+                f"{move['variant']} {move['patient_id']} {move['from']}→{move['to']}"
+                for move in plan["quota_moves"]
+            ) if plan["quota_moves"] else "Additional test-quota moves: none.",
+            "",
+        ])
     lines.extend([
         "",
         "## Stratification",
@@ -566,10 +702,83 @@ def audit(args):
     return 0
 
 
+def generate(args):
+    """Rebuild the corrected historical split, then apply the LIDC-IDRI revision."""
+    test_size = 0.1
+    x2ct_reference = Path(args.x2ct_reference_dir)
+    x2ct_bytes = {name: (x2ct_reference / name).read_bytes() for name in X2CT_SPLITS}
+    output_dir = Path(args.output_dir).resolve()
+    protected = {(output_dir / name).resolve() for name in INTERNAL_SPLITS + X2CT_SPLITS}
+    protected.update((x2ct_reference / name).resolve() for name in X2CT_SPLITS)
+    reports = {Path(args.report).resolve(), Path(args.conflicts).resolve()}
+    if len(reports) != 2 or reports & protected or {path.suffix for path in reports} != {".md", ".json"}:
+        raise ValueError("Use distinct .md and .json audit paths that do not point to split files")
+    if output_dir.exists() and not output_dir.is_dir():
+        raise ValueError(f"Output path is not a directory: {output_dir}")
+    for name, raw in x2ct_bytes.items():
+        destination = output_dir / name
+        if destination.exists() and destination.read_bytes() != raw:
+            raise ValueError(f"Existing {name} differs from the fixed X2CT reference")
+
+    first_attempt = first_attempt_from_inventories(
+        args.real_root, args.derived_root, test_size, SEED, historical=True
+    )
+    with tempfile.TemporaryDirectory(prefix="split-reference-") as temporary:
+        reference_dir = Path(temporary)
+        for variant, split_data in first_attempt.items():
+            for split in ("train", "test"):
+                name = f"{variant}_{split}.txt"
+                (reference_dir / name).write_text(
+                    "".join(f"{entry}\n" for entry in sorted(split_data[split])),
+                    encoding="utf-8",
+                )
+        for name, raw in x2ct_bytes.items():
+            (reference_dir / name).write_bytes(raw)
+        plan = plan_patient_splits(reference_dir, SEED)
+        baseline_outputs = {name: list(entries) for name, entries in plan["outputs"].items()}
+        baseline_bytes = {
+            name: "".join(f"{entry}\n" for entry in baseline_outputs[name]).encode("utf-8")
+            for name in INTERNAL_SPLITS
+        }
+        if hashlib.sha256(b"".join(baseline_bytes.values())).hexdigest() != HISTORICAL_SPLITS_SHA256:
+            raise ValueError("Processed inventories did not reproduce the corrected internal splits at 6421e65")
+        original_x2ct = {name: plan["original"][name] for name in X2CT_SPLITS}
+        plan["original"] = {**baseline_outputs, **original_x2ct}
+        plan["conflicts"] = []
+        apply_lidc_revision(plan)
+        publish_splits(plan, reference_dir, output_dir)
+        plan["digests"] = {
+            name: hashlib.sha256(
+                x2ct_bytes[name] if name in X2CT_SPLITS else baseline_bytes[name]
+            ).hexdigest()
+            for name in INTERNAL_SPLITS + X2CT_SPLITS
+        }
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    for name, raw in x2ct_bytes.items():
+        destination = output_dir / name
+        if not destination.exists():
+            with tempfile.NamedTemporaryFile("wb", dir=output_dir, delete=False) as stream:
+                stream.write(raw)
+                temporary = Path(stream.name)
+            temporary.replace(destination)
+        if destination.read_bytes() != raw:
+            raise ValueError(f"Published {name} differs from the fixed X2CT reference")
+    write_audit_reports(
+        plan,
+        Path(args.report),
+        Path(args.conflicts),
+        SEED,
+        test_size,
+        first_attempt,
+        {"status": "reproduced_from_inventories", "test_size": test_size},
+    )
+    return 0
+
+
 def publish_splits(plan, reference_dir, output_dir):
     output_dir.parent.mkdir(parents=True, exist_ok=True)
-    if output_dir.exists():
-        output_dir.rmdir()
+    output_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="split-audit-", dir=output_dir.parent) as temporary:
         staged = Path(temporary) / "splits"
         staged.mkdir()
@@ -581,7 +790,10 @@ def publish_splits(plan, reference_dir, output_dir):
         for name, digest in plan["digests"].items():
             if hashlib.sha256((reference_dir / name).read_bytes()).hexdigest() != digest:
                 raise ValueError(f"Reference changed during split generation: {name}")
-        staged.rename(output_dir)
+        for name in plan["outputs"]:
+            target = output_dir / name
+            if not target.is_file() or target.read_bytes() != (staged / name).read_bytes():
+                write_atomic(target, (staged / name).read_text(encoding="utf-8"))
 
 
 def main(args):
@@ -679,6 +891,17 @@ def main(args):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["generate"]:
+        parser = argparse.ArgumentParser(description="Generate the LIDC-IDRI cohort revision from HDF5 inventories")
+        parser.add_argument("generate")
+        parser.add_argument("--real-root", required=True)
+        parser.add_argument("--derived-root", required=True)
+        parser.add_argument("--x2ct-reference-dir", default="splits")
+        parser.add_argument("--output-dir", required=True)
+        parser.add_argument("--report", default="reports/lidc-split-audit.md")
+        parser.add_argument("--conflicts", default="reports/lidc-split-conflicts.json")
+        raise SystemExit(generate(parser.parse_args()))
+
     if sys.argv[1:2] == ["audit"]:
         parser = argparse.ArgumentParser(description="Audit and repair patient-level train/test splits")
         parser.add_argument("audit")

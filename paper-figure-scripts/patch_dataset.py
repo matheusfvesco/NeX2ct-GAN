@@ -43,19 +43,20 @@ def copy_h5(
 
 
 def process_file(
-    in_path: Path, out_path: Path, mixed_out_path: Path
+    in_path: Path, out_path: Path, mixed_out_path: Path, synthetic_only: bool = False
 ) -> tuple[bool, bool]:
-    """Create a patched copy of the HDF5 file at out_path if both
-    `real_xray1` and `real_xray2` exist in the input file. Also creates a mixed dataset copy.
+    """Create patched HDF5 copies, or retain DRRs for a synthetic-only mixed patient.
     """
     logging.debug("Processing '%s'", in_path)
 
     with h5py.File(in_path, "r") as fin:
         has_rx1 = "real_xray1" in fin
         has_rx2 = "real_xray2" in fin
-        replace_xrays = has_rx1 and has_rx2
+        replace_xrays = has_rx1 and has_rx2 and not synthetic_only
 
-        if not replace_xrays:
+        if synthetic_only:
+            logging.info("Keeping synthetic X-rays for '%s'", in_path)
+        elif not replace_xrays:
             logging.info("Skipping pure patch for '%s' (missing real_xray1/2)", in_path)
         destinations = [out_path, mixed_out_path] if replace_xrays else [mixed_out_path]
         for destination in destinations:
@@ -83,6 +84,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "output_dir", type=Path, help="Output directory to write patched files"
     )
+    parser.add_argument(
+        "--synthetic-only-patient",
+        action="append",
+        default=[],
+        help="Update only this patient's mixed copy, retaining DRRs instead of replacing them with real X-rays",
+    )
     parser.add_argument("--verbose", "-v", action="store_true", help="Verbose logging")
 
     args = parser.parse_args(argv)
@@ -99,6 +106,14 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     found = list(find_ct_files(input_dir))
+    synthetic_only_patients = set(args.synthetic_only_patient)
+    if synthetic_only_patients:
+        matching = [path for path in found if path.parent.name in synthetic_only_patients]
+        missing = synthetic_only_patients - {path.parent.name for path in matching}
+        if missing:
+            logging.error("Patients not found under input directory: %s", ", ".join(sorted(missing)))
+            return 2
+        found = matching
     logging.info("Found %d ct_xray_data.h5 files under %s", len(found), input_dir)
 
     processed_pure_count = 0
@@ -116,8 +131,12 @@ def main(argv: list[str] | None = None) -> int:
         out_file = output_dir.joinpath(rel)
         mixed_out_file = mixed_output_dir.joinpath(rel)
 
+        synthetic_only = in_file.parent.name in synthetic_only_patients
         try:
-            p_pure, p_mixed = process_file(in_file, out_file, mixed_out_file)
+            p_pure, p_mixed = process_file(
+                in_file, out_file, mixed_out_file,
+                synthetic_only=synthetic_only,
+            )
             if p_pure:
                 processed_pure_count += 1
             if p_mixed:
@@ -125,14 +144,14 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             logging.exception("Error processing '%s': %s", in_file, exc)
             skipped += 1
-            # try to remove a possibly partially-written file
-            try:
-                if out_file.exists():
-                    out_file.unlink()
-                if mixed_out_file.exists():
-                    mixed_out_file.unlink()
-            except Exception:
-                pass
+            if not synthetic_only:
+                try:
+                    if out_file.exists():
+                        out_file.unlink()
+                    if mixed_out_file.exists():
+                        mixed_out_file.unlink()
+                except Exception:
+                    pass
             continue
 
     logging.info(
@@ -141,7 +160,7 @@ def main(argv: list[str] | None = None) -> int:
         processed_mixed_count,
         skipped,
     )
-    return 0
+    return 2 if synthetic_only_patients and skipped else 0
 
 
 if __name__ == "__main__":

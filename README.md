@@ -111,24 +111,16 @@ To preview the patched dataset inside the directory `output/preview/data/GAN-dat
 
 #### 1.4. Dataset splitting
 
-Run the following commands to create dataset splits inside the `splits/` directory
-```bash
-python paper-figure-scripts/split_samples.py output/preprocess/GAN-dataset-complete splits synthetic 0.1
-```
+After the processed real and derived inventories are available, generate the reviewed splits with:
 
 ```bash
-python paper-figure-scripts/split_samples.py output/preprocess/GAN-dataset-complete-real splits real 0.1
+python paper-figure-scripts/split_samples.py generate \
+    --real-root output/preprocess/GAN-dataset-complete-clipped-shifted-real \
+    --derived-root output/preprocess/GAN-dataset-complete-clipped-shifted \
+    --x2ct-reference-dir splits \
+    --output-dir splits \
+    --report reports/lidc-split-audit.md \
+    --conflicts reports/lidc-split-conflicts.json
 ```
 
-To audit and regenerate patient-level splits from the versioned references with reproducible, stratified quotas while treating the X2CT lists as fixed references, run:
-
-```bash
-python paper-figure-scripts/split_samples.py audit \
-    --reference-dir splits \
-    --output-dir splits/reprocessed \
-    --report reports/split-audit.md \
-    --conflicts reports/split-conflicts.json
-```
-
-This preserves the real-X-ray/no-real-X-ray test quotas and leaves all eight reference lists unchanged. To also reproduce the original seed-42 attempt in the audit JSON, provide both `--real-root` and `--derived-root` pointing to the corresponding HDF5 inventories.
-The output directory must be empty; use a new destination for each subsequent audit run.
+The command reconstructs the corrected internal division from the HDF5 folder-name inventories, then applies the LIDC-IDRI cohort revision. It does not need pre-existing internal split files. The official X2CT lists are fixed inputs and remain byte-identical. The five excluded IDs are included logically during historical reconstruction, so their HDF5 files are not required. They are excluded from all six final internal lists. No HDF5 conversion is needed; use the revised lists to select samples. The audit records counts, exclusions and promotions.

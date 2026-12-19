@@ -1,8 +1,12 @@
+import argparse
+import hashlib
 import json
+import runpy
 import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 
 SCRIPT = Path(__file__).parents[1] / "paper-figure-scripts" / "split_samples.py"
 
@@ -256,3 +260,153 @@ def test_first_attempt_groups_different_hdf5_series_for_one_patient(tmp_path):
     )
     assert len(patient_conflict["internal_test_entries"]) == 4
     assert patient_conflict["physical_file_count"] == 2
+
+
+def test_lidc_revision_keeps_existing_membership_and_applies_only_required_moves():
+    module = runpy.run_path(str(SCRIPT))
+    apply_revision = module["apply_lidc_revision"]
+    excluded = [
+        "ACRIN-NSCLC-FDG-PET-134",
+        "ACRIN-NSCLC-FDG-PET-164",
+        "AP-2BGM",
+        "AP-ANXW",
+        "COVID-19-AR-16406502",
+    ]
+    lidc = [f"LIDC-IDRI-{index:04}" for index in range(1, 198)]
+    real_test = set(lidc[:16] + excluded[1:])
+    real_train = set(lidc[16:] + [excluded[0]])
+    x2ct_train = set(sorted(real_train & set(lidc))[:-6])
+    nonreal = [f"SYN-{index:04}" for index in range(2026)]
+    nonreal_test = set(nonreal[:202])
+    nonreal_train = set(nonreal[202:])
+    patient_of = {patient: patient for patient in lidc + excluded + nonreal}
+    outputs = {
+        "real_train.txt": sorted(real_train),
+        "real_test.txt": sorted(real_test),
+        "synthetic_train.txt": sorted(real_train | nonreal_train),
+        "synthetic_test.txt": sorted(real_test | nonreal_test),
+        "mixed_train.txt": sorted(real_train | nonreal_train),
+        "mixed_test.txt": sorted(real_test | nonreal_test),
+    }
+
+    def make_plan(reverse=False):
+        entries = {name: list(values) for name, values in outputs.items()}
+        if reverse:
+            entries = {name: list(reversed(values)) for name, values in entries.items()}
+        return {"outputs": entries, "patient_of": patient_of, "x2ct_train": x2ct_train}
+
+    first, reordered = make_plan(), make_plan(reverse=True)
+    apply_revision(first)
+    apply_revision(reordered)
+
+    assert first["outputs"] == reordered["outputs"]
+    assert len(first["outputs"]["real_train.txt"]) == 177
+    assert len(first["outputs"]["real_test.txt"]) == 20
+    assert set(first["outputs"]["real_test.txt"]) - set(first["cohort_promotions"]) == set(lidc[:16])
+    assert len(first["cohort_promotions"]) == 4
+    assert not set(first["outputs"]["real_train.txt"] + first["outputs"]["real_test.txt"]) & set(excluded)
+    assert first["outputs"]["synthetic_train.txt"] == first["outputs"]["mixed_train.txt"]
+    assert first["outputs"]["synthetic_test.txt"] == first["outputs"]["mixed_test.txt"]
+    assert len(first["outputs"]["mixed_test.txt"]) == 222
+    assert len(first["outputs"]["mixed_train.txt"]) == 2001
+    assert first["quota_moves"] == []
+    assert set(first["outputs"]["mixed_test.txt"]) & x2ct_train == set()
+    assert all(set(excluded).isdisjoint(entries) for entries in first["outputs"].values())
+
+
+def test_historical_inventory_does_not_require_excluded_hdf5(tmp_path):
+    module = runpy.run_path(str(SCRIPT))
+    retained = tmp_path / "LIDC-IDRI-0001"
+    retained.mkdir()
+    (retained / "sample.h5").touch()
+    first = module["split_inventory"](tmp_path, 0.5, 42, "real", historical=True)
+    for patient in module["COHORT_EXCLUSIONS"]:
+        folder = tmp_path / patient
+        folder.mkdir()
+        (folder / "sample.h5").touch()
+    second = module["split_inventory"](tmp_path, 0.5, 42, "real", historical=True)
+    assert (first["train"], first["test"]) == (second["train"], second["test"])
+    assert not module["COHORT_EXCLUSIONS"] & first["files_by_sample"].keys()
+
+
+def test_generate_is_identical_for_empty_and_existing_output_directories(tmp_path, monkeypatch):
+    module = runpy.run_path(str(SCRIPT))
+    excluded = [
+        "ACRIN-NSCLC-FDG-PET-134",
+        "ACRIN-NSCLC-FDG-PET-164",
+        "AP-2BGM",
+        "AP-ANXW",
+        "COVID-19-AR-16406502",
+    ]
+    lidc = [f"LIDC-IDRI-{index:04}" for index in range(1, 198)]
+    real_test = set(lidc[:16] + excluded[1:])
+    real_train = set(lidc[16:] + [excluded[0]])
+    x2ct_train = set(sorted(real_train & set(lidc))[:-6])
+    nonreal = [f"SYN-{index:04}" for index in range(2026)]
+    nonreal_test = set(nonreal[:202])
+    nonreal_train = set(nonreal[202:])
+    attempts = {
+        "real": {"train": real_train, "test": real_test, "files_by_sample": {}},
+        "synthetic": {
+            "train": real_train | nonreal_train,
+            "test": real_test | nonreal_test,
+            "files_by_sample": {},
+        },
+        "mixed": {
+            "train": real_train | nonreal_train,
+            "test": real_test | nonreal_test,
+            "files_by_sample": {},
+        },
+    }
+    monkeypatch.setitem(
+        module["generate"].__globals__, "first_attempt_from_inventories", lambda *args, **kwargs: attempts
+    )
+    baseline = "".join(
+        f"{entry}\n"
+        for variant in ("real", "synthetic", "mixed")
+        for split in ("train", "test")
+        for entry in sorted(attempts[variant][split])
+    ).encode()
+    monkeypatch.setitem(module["generate"].__globals__, "HISTORICAL_SPLITS_SHA256", hashlib.sha256(baseline).hexdigest())
+    reference = tmp_path / "official-x2ct"
+    reference.mkdir()
+    (reference / "x2ct_train.txt").write_bytes(b"Ctrain\r\n")
+    (reference / "x2ct_test.txt").write_bytes(b"Ctest\r\n")
+    output = tmp_path / "output"
+    args = argparse.Namespace(
+        real_root="unused-real-root",
+        derived_root="unused-derived-root",
+        x2ct_reference_dir=reference,
+        output_dir=output,
+        report=tmp_path / "audit.md",
+        conflicts=tmp_path / "conflicts.json",
+    )
+
+    with monkeypatch.context() as invalid:
+        invalid.setitem(module["generate"].__globals__, "HISTORICAL_SPLITS_SHA256", "invalid")
+        with pytest.raises(ValueError, match="did not reproduce"):
+            module["generate"](args)
+        assert not output.exists()
+    assert module["generate"](args) == 0
+    first = {path.name: path.read_bytes() for path in output.glob("*.txt")}
+    assert module["generate"](args) == 0
+    second = {path.name: path.read_bytes() for path in output.glob("*.txt")}
+
+    historical_output = tmp_path / "historical-output"
+    historical_output.mkdir()
+    for variant, split_data in attempts.items():
+        for split in ("train", "test"):
+            (historical_output / f"{variant}_{split}.txt").write_text(
+                "".join(f"{entry}\n" for entry in sorted(split_data[split])), encoding="utf-8"
+            )
+    for name in ("x2ct_train.txt", "x2ct_test.txt"):
+        (historical_output / name).write_bytes((reference / name).read_bytes())
+    args.output_dir = historical_output
+    assert module["generate"](args) == 0
+    historical = {path.name: path.read_bytes() for path in historical_output.glob("*.txt")}
+
+    assert first == second
+    assert first == historical
+    assert first["x2ct_train.txt"] == b"Ctrain\r\n"
+    assert first["x2ct_test.txt"] == b"Ctest\r\n"
+    assert len(first) == 8
